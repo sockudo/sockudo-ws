@@ -55,7 +55,7 @@ use crate::handshake::{
     validate_selected_protocol,
 };
 use crate::heartbeat::{Deadline, Heartbeat, bounded_close_reason};
-use crate::protocol::{Message, Protocol, Role};
+use crate::protocol::{BinaryPeek, Message, Protocol, Role};
 
 #[cfg(any(feature = "http2", feature = "http3"))]
 use crate::extended_connect::{
@@ -293,6 +293,9 @@ where
 enum DeadlineReadOutcome {
     Read(io::Result<usize>),
     Deadline(Deadline, Option<io::Result<usize>>),
+    /// `next_or`'s other future completed; any bytes the cancelled read had
+    /// already received are in the buffer, and its EOF/error result is kept.
+    Interrupted(Option<io::Result<usize>>),
 }
 
 async fn read_more_until<R>(
@@ -301,6 +304,7 @@ async fn read_more_until<R>(
     deadline: Deadline,
     hard_timeout: Option<Deadline>,
     epoch: Instant,
+    interrupt: Option<&mut (dyn Interrupt + '_)>,
 ) -> DeadlineReadOutcome
 where
     R: AsyncRead + ?Sized,
@@ -311,13 +315,19 @@ where
         ::compio::time::sleep_until(epoch + Duration::from_millis(deadline.at())).await;
     }
     .fuse();
-    futures_util::pin_mut!(read, timer);
+    let interrupted = wait_interrupt(interrupt).fuse();
+    futures_util::pin_mut!(read, timer, interrupted);
 
     // A ready read needs no timer registration. The caller rechecks heartbeat
     // deadlines before parsing newly read bytes; simultaneous EOF/errors keep
     // the read result, which the previous unbiased selection also permitted.
     futures_util::select_biased! {
         result = read => DeadlineReadOutcome::Read(result),
+        () = interrupted => {
+            cancel.cancel();
+            let result = read.await;
+            DeadlineReadOutcome::Interrupted((!read_was_cancelled(&result)).then_some(result))
+        }
         () = timer => {
             cancel.cancel();
             if !matches!(deadline, Deadline::Ping(_)) {
@@ -349,6 +359,110 @@ where
             }
         }
     }
+}
+
+/// Result of [`CompioWebSocketStream::next_or`] and [`CompioSplitReader::next_or`].
+#[derive(Debug)]
+pub enum NextOr<T> {
+    /// The stream produced its next item first, exactly as `next()` returns it.
+    Next(Option<Result<Message>>),
+    /// The other future completed first. A transport read in flight was
+    /// cancelled and awaited, so bytes it had already received stay buffered.
+    Other(T),
+}
+
+/// Item returned by `next_into`.
+#[derive(Debug)]
+pub enum Received<B> {
+    /// The payload of a final, uncompressed Binary frame, read and unmasked
+    /// directly into the buffer returned by the allocator.
+    Binary(B),
+    /// Any other message, as `next()` returns it: Text, control frames and
+    /// fragmented Binary messages.
+    Message(Message),
+}
+
+/// Polled while a receive waits for transport input; see `next_or`.
+trait Interrupt {
+    fn poll_interrupt(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()>;
+}
+
+/// The caller's future in `next_or`, polled until it yields its output once.
+struct RaceWith<'a, F: Future> {
+    future: Pin<&'a mut F>,
+    output: Option<F::Output>,
+}
+
+impl<F: Future> Interrupt for RaceWith<'_, F> {
+    fn poll_interrupt(&mut self, cx: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+        if self.output.is_some() {
+            return std::task::Poll::Ready(());
+        }
+        match self.future.as_mut().poll(cx) {
+            std::task::Poll::Ready(output) => {
+                self.output = Some(output);
+                std::task::Poll::Ready(())
+            }
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    }
+}
+
+impl<F: Future> RaceWith<'_, F> {
+    /// Poll the other future once without waiting; true once it has completed.
+    async fn ready_now(&mut self) -> bool {
+        std::future::poll_fn(|cx| std::task::Poll::Ready(self.poll_interrupt(cx).is_ready())).await
+    }
+
+    fn take(&mut self) -> F::Output {
+        self.output
+            .take()
+            .expect("interrupt reported only after the other future completed")
+    }
+}
+
+async fn wait_interrupt(interrupt: Option<&mut (dyn Interrupt + '_)>) {
+    match interrupt {
+        Some(interrupt) => std::future::poll_fn(|cx| interrupt.poll_interrupt(cx)).await,
+        None => std::future::pending().await,
+    }
+}
+
+enum InterruptibleRead {
+    Read(io::Result<usize>),
+    Interrupted(Option<io::Result<usize>>),
+}
+
+/// `read_more` raced against `interrupt`. When the interrupt wins, the read is
+/// cancelled through its `CancelToken` and awaited instead of dropped: Compio
+/// then returns the owned buffer together with any bytes that already arrived.
+async fn read_more_or<R>(
+    reader: &mut R,
+    buf: &mut BytesMut,
+    interrupt: &mut (dyn Interrupt + '_),
+) -> InterruptibleRead
+where
+    R: AsyncRead + ?Sized,
+{
+    let cancel = CancelToken::new();
+    let read = CompioFutureExt::with_cancel(read_more(reader, buf), cancel.clone()).fuse();
+    let interrupted = std::future::poll_fn(|cx| interrupt.poll_interrupt(cx)).fuse();
+    futures_util::pin_mut!(read, interrupted);
+    futures_util::select_biased! {
+        result = read => InterruptibleRead::Read(result),
+        () = interrupted => {
+            cancel.cancel();
+            let result = read.await;
+            InterruptibleRead::Interrupted((!read_was_cancelled(&result)).then_some(result))
+        }
+    }
+}
+
+/// One step of a unified receive.
+enum NextStep {
+    Message(Message),
+    Interrupted,
+    Binary { len: usize, mask: Option<[u8; 4]> },
 }
 
 async fn write_all_owned<W, B>(writer: &mut W, buf: B) -> io::Result<()>
@@ -1552,6 +1666,8 @@ where
 /// A WebSocket stream over a native Compio transport.
 pub struct CompioWebSocketStream<S> {
     inner: S,
+    // EOF or error from a read that `next_or` cancelled after it completed.
+    stashed_read: Option<io::Result<usize>>,
     protocol: Protocol,
     read_buf: BytesMut,
     write_buf: BytesMut,
@@ -1597,6 +1713,7 @@ where
         let heartbeat = Heartbeat::new(&config, 0);
         Self {
             inner,
+            stashed_read: None,
             protocol: Protocol::new(role, config.max_frame_size, config.max_message_size)
                 .with_text_utf8_validation(config.validate_text_utf8),
             read_buf,
@@ -1716,8 +1833,10 @@ where
 
     /// Receive the next WebSocket message.
     ///
-    /// This future is not cancellation-safe. Cancelling it during Close cleanup
-    /// can lose the accepted Close; drive it to completion for ordered delivery.
+    /// This future is not cancellation-safe: dropping it while a transport read
+    /// is in flight can lose received bytes, and cancelling it during Close
+    /// cleanup can lose the accepted Close. Drive it to completion, or use
+    /// [`next_or`](Self::next_or) to race receiving against other work.
     ///
     /// With automatic Ping enabled, custom `AsyncRead` implementations must
     /// cooperate with Compio's current `CancelToken` so a pending read can return
@@ -1799,7 +1918,10 @@ where
                 return Some(Err(Error::ConnectionClosed));
             }
 
-            let read_result = if let Some(deadline) = self.closing_deadline {
+            // A result kept by an interrupted `next_or` is delivered first.
+            let read_result = if let Some(stashed) = self.stashed_read.take() {
+                Some(stashed)
+            } else if let Some(deadline) = self.closing_deadline {
                 if Instant::now() >= deadline {
                     self.post_expiry_read_attempted = true;
                 }
@@ -1828,6 +1950,7 @@ where
                         })
                     }),
                     self.clock_epoch,
+                    None,
                 )
                 .await
                 {
@@ -1838,6 +1961,9 @@ where
                             return Some(Err(error));
                         }
                         read_result
+                    }
+                    DeadlineReadOutcome::Interrupted(_) => {
+                        unreachable!("plain receive does not race")
                     }
                 }
             } else {
@@ -1860,6 +1986,340 @@ where
                     return Some(Err(e.into()));
                 }
             }
+        }
+    }
+
+    /// Receive the next message, or complete `other` first, without losing data.
+    ///
+    /// `other` is polled once before anything else, so a ready `other` is never
+    /// starved by buffered input. Then buffered messages are delivered as by
+    /// [`next`](Self::next). While waiting for transport input, the read is
+    /// raced against `other`; if `other` wins, the read is cancelled through
+    /// Compio's `CancelToken` and awaited rather than dropped, so bytes it had
+    /// already received stay buffered and an EOF or error it returned is reported
+    /// by the next receive. This makes a `select!`-style loop over a socket and
+    /// an outbound queue safe on one task:
+    ///
+    /// ```ignore
+    /// loop {
+    ///     match ws.next_or(outbound.recv()).await {
+    ///         NextOr::Next(Some(message)) => handle(message?),
+    ///         NextOr::Next(None) => break,
+    ///         NextOr::Other(Ok(reply)) => ws.send(reply).await?,
+    ///         NextOr::Other(Err(_)) => break,
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Only the wait for transport input is raced: queued output, automatic
+    /// control responses and an in-progress Close handshake complete first.
+    /// Custom `AsyncRead` implementations must cooperate with Compio's
+    /// `CancelToken`, as for automatic Ping. If `next_or` itself is dropped, it
+    /// is no more cancellation-safe than `next`.
+    pub async fn next_or<F: Future>(&mut self, other: F) -> NextOr<F::Output> {
+        let other = std::pin::pin!(other);
+        let mut race = RaceWith {
+            future: other,
+            output: None,
+        };
+        if race.ready_now().await {
+            return NextOr::Other(race.take());
+        }
+        match self.next_impl(Some(&mut race), false).await {
+            None => NextOr::Next(None),
+            Some(Ok(NextStep::Message(message))) => NextOr::Next(Some(Ok(message))),
+            Some(Ok(NextStep::Interrupted)) => NextOr::Other(race.take()),
+            Some(Ok(NextStep::Binary { .. })) => {
+                unreachable!("next_or does not take zero-copy frames")
+            }
+            Some(Err(error)) => NextOr::Next(Some(Err(error))),
+        }
+    }
+
+    /// Receive the next message, reading Binary payloads into caller memory.
+    ///
+    /// For a final, uncompressed Binary frame, `alloc(len)` is called with the
+    /// payload length once the header is parsed. Payload bytes that already
+    /// arrived are copied in and the rest is read from the transport directly
+    /// into the returned buffer, which is then unmasked in place and returned as
+    /// [`Received::Binary`]. The payload is appended after any bytes the buffer
+    /// already holds; a buffer that cannot reserve `len` more bytes fails the
+    /// receive with [`Error::Capacity`]. Every other message (Text, control
+    /// frames, fragmented Binary) is returned as [`Received::Message`], exactly
+    /// as [`next`](Self::next) would.
+    ///
+    /// Messages are parsed one at a time in this mode, so a large Binary frame
+    /// that follows a small message in the same read is still delivered into
+    /// caller memory. While a payload is being filled, hard idle and Pong
+    /// deadlines still terminate the connection, but no automatic Ping is sent
+    /// until the frame is complete. Like `next`, this future is not
+    /// cancellation-safe.
+    pub async fn next_into<B, F>(&mut self, alloc: F) -> Option<Result<Received<B>>>
+    where
+        B: ::compio::buf::IoBufMut,
+        F: FnOnce(usize) -> B,
+    {
+        let (len, mask) = match self.next_impl(None, true).await? {
+            Ok(NextStep::Message(message)) => return Some(Ok(Received::Message(message))),
+            Ok(NextStep::Binary { len, mask }) => (len, mask),
+            Ok(NextStep::Interrupted) => unreachable!("next_into does not race"),
+            Err(error) => return Some(Err(error)),
+        };
+        self.fill_binary(alloc(len), len, mask)
+            .await
+            .map(|result| result.map(Received::Binary))
+    }
+
+    /// Read a taken Binary frame's payload into `buf`; see `next_into`.
+    async fn fill_binary<B: ::compio::buf::IoBufMut>(
+        &mut self,
+        mut buf: B,
+        len: usize,
+        mask: Option<[u8; 4]>,
+    ) -> Option<Result<B>> {
+        let start = buf.buf_len();
+        if buf.reserve(len).is_err() {
+            // The header is consumed; the stream cannot resynchronize.
+            self.heartbeat.stop();
+            self.state = CompioStreamState::Closed;
+            return Some(Err(Error::Capacity(
+                "next_into buffer cannot hold the Binary payload",
+            )));
+        }
+        let buffered = len.min(self.read_buf.len());
+        buf.extend_from_slice(&self.read_buf[..buffered])
+            .expect("capacity reserved above");
+        bytes::Buf::advance(&mut self.read_buf, buffered);
+        let end = start + len;
+        while buf.buf_len() < end {
+            let filled = buf.buf_len();
+            let read = self.inner.read(buf.slice(filled..end));
+            let BufResult(result, slice) = match self.heartbeat.next_hard_deadline() {
+                Some(deadline) => {
+                    let at = self.clock_epoch + Duration::from_millis(deadline.at());
+                    match compio_until(at, read).await {
+                        Some(output) => output,
+                        None => {
+                            // The cancelled owned read took the buffer with it.
+                            let now = self.clock_epoch.elapsed().as_millis() as u64;
+                            let error = self.handle_deadline(deadline, now).await;
+                            self.heartbeat.stop();
+                            self.state = CompioStreamState::Closed;
+                            return Some(Err(error.unwrap_or(Error::ConnectionClosed)));
+                        }
+                    }
+                }
+                None => read.await,
+            };
+            buf = ::compio::buf::IntoInner::into_inner(slice);
+            match result {
+                Ok(0) => {
+                    self.heartbeat.stop();
+                    self.state = CompioStreamState::Closed;
+                    return None;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.heartbeat.stop();
+                    self.state = CompioStreamState::Closed;
+                    return Some(Err(error.into()));
+                }
+            }
+        }
+        if let Some(mask) = mask {
+            crate::simd::apply_mask(&mut buf.as_mut_slice()[start..end], mask);
+        }
+        if self.heartbeat.tracks_inbound_activity() {
+            let now = self.clock_epoch.elapsed().as_millis() as u64;
+            self.heartbeat.on_inbound(now, None);
+        }
+        Some(Ok(buf))
+    }
+
+    /// `next` with an optional race and zero-copy Binary frames, for `next_or`
+    /// and `next_into`. Plain `next` keeps its own copy of this loop: routing it
+    /// through here cost about 10% on small-message receive throughput. Keep
+    /// the two in sync.
+    async fn next_impl(
+        &mut self,
+        mut interrupt: Option<&mut (dyn Interrupt + '_)>,
+        zero_copy: bool,
+    ) -> Option<Result<NextStep>> {
+        loop {
+            if self.state == CompioStreamState::Closed {
+                return None;
+            }
+
+            if let Some(msg) = self.next_pending_message() {
+                if self.heartbeat.tracks_inbound_activity() {
+                    let now = self.clock_epoch.elapsed().as_millis() as u64;
+                    let pong = match &msg {
+                        Message::Pong(payload) => Some(payload),
+                        _ => None,
+                    };
+                    self.heartbeat.on_inbound(now, pong);
+                }
+                return Some(
+                    self.handle_incoming_message(msg)
+                        .await
+                        .map(NextStep::Message),
+                );
+            }
+
+            if let Some(error) = self.pending_parse_error.take() {
+                self.heartbeat.stop();
+                self.state = CompioStreamState::Closed;
+                return Some(Err(error));
+            }
+
+            // Buffered bytes have not been accepted yet, so an expired deadline
+            // must win before parsing can turn them into application messages.
+            if let Some(deadline) = self.heartbeat.next_deadline() {
+                let now = self.clock_epoch.elapsed().as_millis() as u64;
+                if deadline.at() <= now {
+                    if let Some(error) = self.handle_expired_deadline(now).await {
+                        return Some(Err(error));
+                    }
+                    continue;
+                }
+            }
+
+            let parsed = if zero_copy && self.state == CompioStreamState::Open {
+                match self.protocol.peek_binary_frame(&mut self.read_buf) {
+                    BinaryPeek::Take { len, mask } => {
+                        return Some(Ok(NextStep::Binary { len, mask }));
+                    }
+                    // Keep a partial header away from the parser, which would
+                    // otherwise consume it and deliver the frame as Bytes.
+                    BinaryPeek::NeedMore => Ok(false),
+                    BinaryPeek::Other => self.process_read_buf_one(),
+                }
+            } else {
+                self.process_read_buf()
+            };
+            match parsed {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    self.pending_parse_error = Some(error);
+                    if self.state == CompioStreamState::Open {
+                        self.state = CompioStreamState::ReadErrorPending;
+                    }
+                    continue;
+                }
+            }
+
+            // Fed output goes out before waiting for transport input, so a
+            // feed-then-read request/reply cannot stall on unwritten bytes.
+            if !self.write_buf.is_empty()
+                && self.state == CompioStreamState::Open
+                && let Err(error) = self.flush().await
+            {
+                return Some(Err(error));
+            }
+
+            // Accepted messages are drained before enforcing the new-I/O budget.
+            // Every budget gets one nonwaiting post-expiry read, not one per next().
+            if let Some(deadline) = self.closing_deadline
+                && Instant::now() >= deadline
+                && self.post_expiry_read_attempted
+            {
+                self.state = CompioStreamState::Closed;
+                if !self.write_shutdown_complete && self.write_buf.is_empty() {
+                    self.write_shutdown_complete = matches!(
+                        compio_until(deadline, self.inner.shutdown()).await,
+                        Some(Ok(()))
+                    );
+                }
+                return Some(Err(Error::ConnectionClosed));
+            }
+
+            let read_result = if let Some(stashed) = self.stashed_read.take() {
+                Some(stashed)
+            } else if let Some(deadline) = self.closing_deadline {
+                if Instant::now() >= deadline {
+                    self.post_expiry_read_attempted = true;
+                }
+                match compio_until(deadline, read_more(&mut self.inner, &mut self.read_buf)).await {
+                    Some(result) => Some(result),
+                    None => {
+                        // The cancelled owned read must never be resumed or re-parsed.
+                        self.state = CompioStreamState::Closed;
+                        return Some(Err(Error::ConnectionClosed));
+                    }
+                }
+            } else if let Some(deadline) = self.heartbeat.next_deadline() {
+                match read_more_until(
+                    &mut self.inner,
+                    &mut self.read_buf,
+                    deadline,
+                    self.heartbeat.next_hard_deadline().or_else(|| {
+                        // With no hard timeout, the scheduled deadline is Ping.
+                        // Bound buffer recovery from that due time, not read start.
+                        (self.config.pong_timeout != 0).then(|| {
+                            Deadline::Pong(
+                                deadline
+                                    .at()
+                                    .saturating_add(u64::from(self.config.pong_timeout) * 1000),
+                            )
+                        })
+                    }),
+                    self.clock_epoch,
+                    interrupt.as_deref_mut(),
+                )
+                .await
+                {
+                    DeadlineReadOutcome::Read(result) => Some(result),
+                    DeadlineReadOutcome::Deadline(deadline, read_result) => {
+                        let now = self.clock_epoch.elapsed().as_millis() as u64;
+                        if let Some(error) = self.handle_deadline(deadline, now).await {
+                            return Some(Err(error));
+                        }
+                        read_result
+                    }
+                    DeadlineReadOutcome::Interrupted(read_result) => {
+                        self.stash_interrupted_read(read_result);
+                        return Some(Ok(NextStep::Interrupted));
+                    }
+                }
+            } else if let Some(interrupt) = interrupt.as_deref_mut() {
+                match read_more_or(&mut self.inner, &mut self.read_buf, interrupt).await {
+                    InterruptibleRead::Read(result) => Some(result),
+                    InterruptibleRead::Interrupted(read_result) => {
+                        self.stash_interrupted_read(read_result);
+                        return Some(Ok(NextStep::Interrupted));
+                    }
+                }
+            } else {
+                Some(read_more(&mut self.inner, &mut self.read_buf).await)
+            };
+
+            let Some(read_result) = read_result else {
+                continue;
+            };
+            match read_result {
+                Ok(0) => {
+                    self.heartbeat.stop();
+                    self.state = CompioStreamState::Closed;
+                    return None;
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    self.heartbeat.stop();
+                    self.state = CompioStreamState::Closed;
+                    return Some(Err(e.into()));
+                }
+            }
+        }
+    }
+
+    /// Keep a cancelled read's terminal result for the next receive. Bytes it
+    /// read are already in `read_buf`.
+    fn stash_interrupted_read(&mut self, result: Option<io::Result<usize>>) {
+        match result {
+            Some(Ok(n)) if n > 0 => {}
+            Some(result) => self.stashed_read = Some(result),
+            None => {}
         }
     }
 
@@ -2081,6 +2541,27 @@ where
         result.map(|()| !self.pending_messages.is_empty())
     }
 
+    /// Parse at most one message, so `next_into` can inspect every frame header.
+    fn process_read_buf_one(&mut self) -> Result<bool> {
+        if self.read_buf.is_empty() {
+            return Ok(false);
+        }
+        debug_assert!(self.pending_messages.is_empty());
+        let mut accepted_fragment = false;
+        let result = self
+            .protocol
+            .process_next_with_activity(&mut self.read_buf, &mut accepted_fragment);
+        if accepted_fragment && self.heartbeat.tracks_inbound_activity() {
+            self.heartbeat
+                .on_inbound(self.clock_epoch.elapsed().as_millis() as u64, None);
+        }
+        let message = result?;
+        self.batch_has_close = message.as_ref().is_some_and(Message::is_close);
+        Ok(message
+            .map(|message| self.pending_messages.push(message))
+            .is_some())
+    }
+
     #[inline]
     fn next_pending_message(&mut self) -> Option<Message> {
         self.pending_messages.pop()
@@ -2199,6 +2680,7 @@ where
                 cancel_tx: cancel_tx.clone(),
                 shared: shared.clone(),
                 terminal_reported: false,
+                stashed_read: None,
             },
             CompioSplitWriter {
                 application_tx,
@@ -2300,6 +2782,8 @@ pub struct CompioSplitReader<R> {
     cancel_tx: mpsc::UnboundedSender<()>,
     shared: Rc<CompioSplitShared>,
     terminal_reported: bool,
+    // EOF or error from a read that `next_or` cancelled after it completed.
+    stashed_read: Option<io::Result<usize>>,
 }
 
 /// Write half of a split Compio WebSocket stream.
@@ -2319,7 +2803,146 @@ where
     R: AsyncRead,
 {
     /// Receive the next message, including Ping and Pong control frames.
+    ///
+    /// Dropping this future while a transport read is in flight can lose
+    /// received bytes; use [`next_or`](Self::next_or) to race receiving against
+    /// other work.
     pub async fn next(&mut self) -> Option<Result<Message>> {
+        match self.next_impl(None, false).await? {
+            Ok(NextStep::Message(message)) => Some(Ok(message)),
+            Ok(NextStep::Interrupted | NextStep::Binary { .. }) => {
+                unreachable!("plain receive neither races nor takes zero-copy frames")
+            }
+            Err(error) => Some(Err(error)),
+        }
+    }
+
+    /// Receive the next message, or complete `other` first, without losing data.
+    ///
+    /// Same contract as [`CompioWebSocketStream::next_or`]: `other` is polled
+    /// first, buffered messages are delivered next, and a transport read that
+    /// loses the race is cancelled and awaited rather than dropped.
+    pub async fn next_or<F: Future>(&mut self, other: F) -> NextOr<F::Output> {
+        let other = std::pin::pin!(other);
+        let mut race = RaceWith {
+            future: other,
+            output: None,
+        };
+        if race.ready_now().await {
+            return NextOr::Other(race.take());
+        }
+        match self.next_impl(Some(&mut race), false).await {
+            None => NextOr::Next(None),
+            Some(Ok(NextStep::Message(message))) => NextOr::Next(Some(Ok(message))),
+            Some(Ok(NextStep::Interrupted)) => NextOr::Other(race.take()),
+            Some(Ok(NextStep::Binary { .. })) => {
+                unreachable!("next_or does not take zero-copy frames")
+            }
+            Some(Err(error)) => NextOr::Next(Some(Err(error))),
+        }
+    }
+
+    /// Receive the next message, reading Binary payloads into caller memory.
+    ///
+    /// Same contract as [`CompioWebSocketStream::next_into`]; heartbeat and
+    /// close deadlines are enforced by the writer driver, which can end the
+    /// connection while a payload is being filled.
+    pub async fn next_into<B, F>(&mut self, alloc: F) -> Option<Result<Received<B>>>
+    where
+        B: ::compio::buf::IoBufMut,
+        F: FnOnce(usize) -> B,
+    {
+        let (len, mask) = match self.next_impl(None, true).await? {
+            Ok(NextStep::Message(message)) => return Some(Ok(Received::Message(message))),
+            Ok(NextStep::Binary { len, mask }) => (len, mask),
+            Ok(NextStep::Interrupted) => unreachable!("next_into does not race"),
+            Err(error) => return Some(Err(error)),
+        };
+        self.fill_binary(alloc(len), len, mask)
+            .await
+            .map(|result| result.map(Received::Binary))
+    }
+
+    fn terminal_result(&mut self) -> Option<Result<NextStep>> {
+        self.terminal_reported = true;
+        match self.shared.terminal.get() {
+            Some(CompioTerminalCause::HeartbeatTimeout) => Some(Err(Error::HeartbeatTimeout)),
+            Some(CompioTerminalCause::IdleTimeout) => Some(Err(Error::IdleTimeout)),
+            _ => None,
+        }
+    }
+
+    async fn fill_binary<B: ::compio::buf::IoBufMut>(
+        &mut self,
+        mut buf: B,
+        len: usize,
+        mask: Option<[u8; 4]>,
+    ) -> Option<Result<B>> {
+        let start = buf.buf_len();
+        if buf.reserve(len).is_err() {
+            // The header is consumed; the stream cannot resynchronize.
+            self.shared.terminate(CompioTerminalCause::ConnectionClosed);
+            self.terminal_reported = true;
+            return Some(Err(Error::Capacity(
+                "next_into buffer cannot hold the Binary payload",
+            )));
+        }
+        let buffered = len.min(self.read_buf.len());
+        buf.extend_from_slice(&self.read_buf[..buffered])
+            .expect("capacity reserved above");
+        bytes::Buf::advance(&mut self.read_buf, buffered);
+        let end = start + len;
+        while buf.buf_len() < end {
+            let filled = buf.buf_len();
+            let outcome = {
+                let read = self.reader.read(buf.slice(filled..end)).fuse();
+                let terminal = self.terminal_rx.next().fuse();
+                futures_util::pin_mut!(read, terminal);
+                futures_util::select_biased! {
+                    cause = terminal => Err(cause),
+                    output = read => Ok(output),
+                }
+            };
+            let BufResult(result, slice) = match outcome {
+                Ok(output) => output,
+                Err(cause) => {
+                    // The dropped owned read took the buffer; the driver ended
+                    // the connection, so nothing resumes this frame.
+                    self.shared
+                        .terminate(cause.unwrap_or(CompioTerminalCause::ConnectionClosed));
+                    return self
+                        .terminal_result()
+                        .map(|result| result.map(|_| unreachable!("terminal results are errors")));
+                }
+            };
+            buf = ::compio::buf::IntoInner::into_inner(slice);
+            match result {
+                Ok(0) => {
+                    let _ = self.control_tx.send(ControlRequest::Eof).await;
+                    self.shared.terminate(CompioTerminalCause::ConnectionClosed);
+                    self.terminal_reported = true;
+                    return None;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    self.shared.terminate(CompioTerminalCause::ConnectionClosed);
+                    self.terminal_reported = true;
+                    return Some(Err(error.into()));
+                }
+            }
+        }
+        if let Some(mask) = mask {
+            crate::simd::apply_mask(&mut buf.as_mut_slice()[start..end], mask);
+        }
+        self.shared.note_inbound();
+        Some(Ok(buf))
+    }
+
+    async fn next_impl(
+        &mut self,
+        mut interrupt: Option<&mut (dyn Interrupt + '_)>,
+        zero_copy: bool,
+    ) -> Option<Result<NextStep>> {
         loop {
             if self.terminal_reported {
                 return None;
@@ -2361,7 +2984,7 @@ where
                         // Data frames only refresh the inactivity clock; no
                         // channel round trip per message.
                         self.shared.note_inbound();
-                        return Some(Ok(msg));
+                        return Some(Ok(NextStep::Message(msg)));
                     }
                 };
                 // The wait for queue capacity may be cancelled, so the reader
@@ -2382,7 +3005,10 @@ where
                     self.shared.terminate(CompioTerminalCause::ConnectionClosed);
                     continue;
                 }
-                return self.pending_messages.pop().map(Ok);
+                return self
+                    .pending_messages
+                    .pop()
+                    .map(|msg| Ok(NextStep::Message(msg)));
             }
 
             if self.pending_parse_error.is_some() {
@@ -2399,7 +3025,43 @@ where
                 return self.pending_parse_error.take().map(Err);
             }
 
-            if !self.read_buf.is_empty() {
+            if zero_copy && self.shared.is_open() {
+                let peek = if self.read_buf.is_empty() {
+                    BinaryPeek::NeedMore
+                } else {
+                    self.protocol.peek_binary_frame(&mut self.read_buf)
+                };
+                match peek {
+                    BinaryPeek::Take { len, mask } => {
+                        return Some(Ok(NextStep::Binary { len, mask }));
+                    }
+                    // Keep a partial header away from the parser.
+                    BinaryPeek::NeedMore => {}
+                    BinaryPeek::Other => {
+                        debug_assert!(self.pending_messages.is_empty());
+                        let mut accepted_fragment = false;
+                        match self
+                            .protocol
+                            .process_next_with_activity(&mut self.read_buf, &mut accepted_fragment)
+                        {
+                            Ok(message) => {
+                                if accepted_fragment {
+                                    self.shared.note_inbound();
+                                }
+                                if let Some(message) = message {
+                                    self.pending_messages.push(message);
+                                    continue;
+                                }
+                            }
+                            Err(error) => {
+                                self.pending_parse_error = Some(error);
+                                self.shared.begin_closing();
+                                continue;
+                            }
+                        }
+                    }
+                }
+            } else if !self.read_buf.is_empty() {
                 debug_assert!(self.pending_messages.is_empty());
                 let mut accepted_fragment = false;
                 match self.protocol.process_into_with_activity(
@@ -2425,7 +3087,35 @@ where
                 }
             }
 
-            let outcome = {
+            let outcome = if let Some(stashed) = self.stashed_read.take() {
+                CompioReadOutcome::Read(stashed)
+            } else if let Some(interrupt) = interrupt.as_deref_mut() {
+                let cancel = CancelToken::new();
+                let read = CompioFutureExt::with_cancel(
+                    read_more(&mut self.reader, &mut self.read_buf),
+                    cancel.clone(),
+                )
+                .fuse();
+                let terminal = self.terminal_rx.next().fuse();
+                let interrupted = std::future::poll_fn(|cx| interrupt.poll_interrupt(cx)).fuse();
+                futures_util::pin_mut!(read, terminal, interrupted);
+                futures_util::select_biased! {
+                    cause = terminal => CompioReadOutcome::Terminal(cause),
+                    result = read => CompioReadOutcome::Read(result),
+                    () = interrupted => {
+                        cancel.cancel();
+                        // Await the cancelled read: Compio returns the owned
+                        // buffer with any bytes that had already arrived.
+                        let result = read.await;
+                        match result {
+                            Ok(n) if n > 0 => {}
+                            result if read_was_cancelled(&result) => {}
+                            result => self.stashed_read = Some(result),
+                        }
+                        return Some(Ok(NextStep::Interrupted));
+                    }
+                }
+            } else {
                 let read = read_more(&mut self.reader, &mut self.read_buf).fuse();
                 let terminal = self.terminal_rx.next().fuse();
                 futures_util::pin_mut!(read, terminal);
@@ -3354,6 +4044,7 @@ where
                         })
                     }),
                     self.clock_epoch,
+                    None,
                 )
                 .await
                 {
@@ -3364,6 +4055,9 @@ where
                             return Some(Err(error));
                         }
                         read_result
+                    }
+                    DeadlineReadOutcome::Interrupted(_) => {
+                        unreachable!("compressed receive does not race")
                     }
                 }
             } else {

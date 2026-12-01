@@ -722,7 +722,7 @@ while let Some(msg) = ws.next().await {
 
 The built-in HTTP/2 and HTTP/3 client/server entry points enable immediate send-side shutdown automatically. When constructing a unified stream directly over a multiplexed transport, call `with_immediate_write_shutdown()` so `close()` sends END_STREAM after the WebSocket Close frame. TCP/TLS streams keep their write half open until the peer's Close.
 
-Unified closing uses one absolute `close_timeout` budget, starting when a local Close is queued or a peer Close is received. Continue polling `next()` after local `close()` to receive the peer's response; a silent peer produces `ConnectionClosed` once, then the stream ends. Crossing Pings do not reset the budget. Cleanup errors or expiration do not replace an accepted Close or an existing idle/Pong timeout. Deadline expiry alone leaves parsed messages deliverable in wire order. A control write failure or timeout instead terminates immediately and may discard undelivered Ping/data messages; an accepted Close remains protected. No new Pong is started after expiry or when Close is already accepted. Every budget permits at most one nonwaiting transport read after expiry across subsequent `next()` calls; a cancelled Compio owned read is never restarted. Zero also limits closing writes and shutdown to one poll. This does not guarantee completion or transmission of Close: Compio drivers may require a runtime turn even for an otherwise writable socket. No hidden grace period is added. Compio `next()` is not generally cancellation-safe: cancelling it during Close cleanup can lose that Close; these delivery guarantees assume the receive future is driven to completion.
+Unified closing uses one absolute `close_timeout` budget, starting when a local Close is queued or a peer Close is received. Continue polling `next()` after local `close()` to receive the peer's response; a silent peer produces `ConnectionClosed` once, then the stream ends. Crossing Pings do not reset the budget. Cleanup errors or expiration do not replace an accepted Close or an existing idle/Pong timeout. Deadline expiry alone leaves parsed messages deliverable in wire order. A control write failure or timeout instead terminates immediately and may discard undelivered Ping/data messages; an accepted Close remains protected. No new Pong is started after expiry or when Close is already accepted. Every budget permits at most one nonwaiting transport read after expiry across subsequent `next()` calls; a cancelled Compio owned read is never restarted. Zero also limits closing writes and shutdown to one poll. This does not guarantee completion or transmission of Close: Compio drivers may require a runtime turn even for an otherwise writable socket. No hidden grace period is added. Compio `next()` is not generally cancellation-safe: dropping it during a read can lose received bytes, and cancelling it during Close cleanup can lose that Close; these delivery guarantees assume the receive future is driven to completion. Use `next_or` to race receiving against other work.
 
 ## Configuration
 
@@ -852,6 +852,42 @@ async fn send_batch<W>(writer: &mut CompioSplitWriter<W>, batch: Vec<Message>) -
 ```
 
 Fed frames are also written as soon as they reach the smaller of `max_backpressure` and the 64 KiB high-water mark, or one by one with `write_coalescing=false`. A Close is never buffered: feeding one sends it immediately, as `send()` does. A split `feed` returning `Ok` means the message was queued; a later write or encoding failure terminates the connection and is reported by the next writer call. Fed frames still unwritten when the peer's Close arrives are discarded.
+
+#### Racing receives safely: `next_or`
+
+A dropped Compio read can lose bytes: the owned buffer, including any partial frame already buffered, belongs to the in-flight operation, and a completion that was queued but not yet polled is discarded. Plain `select!` over `next()` is therefore unsafe on Compio. `next_or(other)` on `CompioWebSocketStream` and `CompioSplitReader` races receiving against any future instead:
+
+```rust
+use sockudo_ws::compio::NextOr;
+
+loop {
+    match ws.next_or(outbound.recv()).await {
+        NextOr::Next(Some(message)) => handle(message?),
+        NextOr::Next(None) => break,
+        NextOr::Other(Ok(reply)) => ws.send(reply).await?,
+        NextOr::Other(Err(_)) => break,
+    }
+}
+```
+
+`other` is polled once first, so a ready outbound queue is not starved by buffered input; buffered messages are delivered next. While waiting for transport input the read is raced against `other`, and if `other` wins the read is cancelled through Compio's `CancelToken` and awaited rather than dropped. Bytes it had received stay buffered, and an EOF or error it returned is reported by the next receive. Only the wait for input is raced: queued output, automatic control responses and an in-progress Close handshake complete first. Custom `AsyncRead` implementations must cooperate with Compio cancellation, as for automatic Ping. Dropping the `next_or` future itself is no safer than dropping `next()`.
+
+#### Zero-copy Binary receive: `next_into`
+
+`next_into(alloc)` on `CompioWebSocketStream` and `CompioSplitReader` reads the payload of a final, uncompressed Binary frame straight into a buffer you provide, for example aligned memory for direct I/O:
+
+```rust
+use sockudo_ws::compio::Received;
+
+match ws.next_into(|len| Vec::with_capacity(len)).await {
+    Some(Ok(Received::Binary(payload))) => store(payload),
+    Some(Ok(Received::Message(other))) => handle(other),
+    Some(Err(error)) => return Err(error),
+    None => return Ok(()),
+}
+```
+
+`alloc(len)` is called once the header is parsed. Bytes that already arrived are copied in and the rest is read from the transport directly into the buffer (`IoBufMut`), which is unmasked in place. The payload is appended after any bytes the buffer already holds; a buffer that cannot reserve `len` more bytes fails with `Error::Capacity` and ends the connection. Text, control frames and fragmented Binary messages come back as `Received::Message`, exactly as `next()` returns them. Messages are parsed one at a time in this mode, so a large Binary frame behind a small message in the same read is still delivered into caller memory. During a payload fill hard idle and Pong deadlines still end the connection, but no automatic Ping is sent until the frame completes. `next_into` is not cancellation-safe.
 
 ### Native keepalive semantics
 

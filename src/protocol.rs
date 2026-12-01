@@ -308,7 +308,86 @@ pub struct Protocol {
     partial_checked: usize,
 }
 
+/// Result of looking for a zero-copy Binary frame at the front of the input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BinaryPeek {
+    /// An unfragmented Binary frame's header was consumed; `len` payload bytes follow.
+    Take { len: usize, mask: Option<[u8; 4]> },
+    /// The input may start such a header but is too short to tell; read more first.
+    NeedMore,
+    /// Use ordinary message processing for the next frame.
+    Other,
+}
+
 impl Protocol {
+    /// Consume the header of a final, uncompressed Binary frame at the front of
+    /// `buf` so its payload can be read straight into a caller buffer.
+    ///
+    /// Only taken at a frame boundary, outside fragmented messages and before any
+    /// Close. Anything the ordinary parser would reject (wrong masking,
+    /// non-minimal or oversized lengths) is left for it, so errors are unchanged.
+    pub(crate) fn peek_binary_frame(&mut self, buf: &mut BytesMut) -> BinaryPeek {
+        if !matches!(self.state, State::Open)
+            || self.fragment_opcode.is_some()
+            || !self.parser.at_frame_boundary()
+        {
+            return BinaryPeek::Other;
+        }
+        // FIN, RSV1-3 clear, Binary opcode.
+        match buf.first() {
+            None => return BinaryPeek::NeedMore,
+            Some(&0x82) => {}
+            Some(_) => return BinaryPeek::Other,
+        }
+        let Some(&b1) = buf.get(1) else {
+            return BinaryPeek::NeedMore;
+        };
+        let masked = b1 & 0x80 != 0;
+        if masked != self.parser.expects_masked() {
+            return BinaryPeek::Other;
+        }
+        let (len, len_bytes) = match b1 & 0x7F {
+            126 => {
+                let Some(ext) = buf.get(2..4) else {
+                    return BinaryPeek::NeedMore;
+                };
+                let len = u16::from_be_bytes([ext[0], ext[1]]) as u64;
+                if len < 126 {
+                    return BinaryPeek::Other;
+                }
+                (len, 2)
+            }
+            127 => {
+                let Some(ext) = buf.get(2..10) else {
+                    return BinaryPeek::NeedMore;
+                };
+                let len = u64::from_be_bytes(ext.try_into().expect("8-byte length"));
+                if len <= 0xFFFF || len >> 63 != 0 {
+                    return BinaryPeek::Other;
+                }
+                (len, 8)
+            }
+            len => (u64::from(len), 0),
+        };
+        if len > self.parser.frame_limit() as u64 || len > self.max_message_size as u64 {
+            return BinaryPeek::Other;
+        }
+        let header_len = 2 + len_bytes + if masked { 4 } else { 0 };
+        let Some(header) = buf.get(..header_len) else {
+            return BinaryPeek::NeedMore;
+        };
+        let mask = masked.then(|| {
+            header[header_len - 4..]
+                .try_into()
+                .expect("4-byte masking key")
+        });
+        bytes::Buf::advance(buf, header_len);
+        BinaryPeek::Take {
+            len: len as usize,
+            mask,
+        }
+    }
+
     /// Create a new protocol handler
     pub fn new(role: Role, max_frame_size: usize, max_message_size: usize) -> Self {
         let expect_masked = role == Role::Server;
