@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Added `feed()` to Compio `CompioWebSocketStream`, `CompioCompressedWebSocketStream`, `CompioSplitWriter` and `CompioCompressedSplitWriter`: frames are encoded into one buffer and written by the next `flush()`/`send()` (or by unified `next()` before it waits for input), or at the smaller of `max_backpressure` and the 64 KiB high-water mark, matching Tokio `SinkExt::feed` batching. On split writers a fed message costs a queue send instead of a driver round trip plus a transport write, so N feeds and one flush cost one round trip and one write
+
 ## [3.1.1] - 2026-11-04
 
 ### Breaking Changes

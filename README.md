@@ -838,6 +838,21 @@ where
 
 Do not add an unconditional final `flush()` after Close, EOF or a stream error: the stream may already be closed. If the application stops this loop while the connection is still open, or pauses it to await a database/channel operation, explicitly flush queued replies before that break or await. This example batches replies; keep `send()` when each reply must be flushed before proceeding. Read-batch batching does not guarantee delivery of queued replies if a Close or error terminates the stream.
 
+Compio streams expose the same batching as async methods. `CompioWebSocketStream::feed` and `CompioCompressedWebSocketStream::feed` encode into the write buffer without writing; `flush()`, the next `send()`, or `next()` once its parsed input batch is exhausted writes everything in one transport write. On native `split()` writers, `CompioSplitWriter::feed` and `CompioCompressedSplitWriter::feed` queue the message to the writer driver without waiting for its write, so feeding N messages and flushing once costs one driver round trip and one write instead of N of each:
+
+```rust
+use sockudo_ws::{CompioSplitWriter, Message};
+
+async fn send_batch<W>(writer: &mut CompioSplitWriter<W>, batch: Vec<Message>) -> sockudo_ws::Result<()> {
+    for message in batch {
+        writer.feed(message).await?;
+    }
+    writer.flush().await
+}
+```
+
+Fed frames are also written as soon as they reach the smaller of `max_backpressure` and the 64 KiB high-water mark, or one by one with `write_coalescing=false`. A Close is never buffered: feeding one sends it immediately, as `send()` does. A split `feed` returning `Ok` means the message was queued; a later write or encoding failure terminates the connection and is reported by the next writer call. Fed frames still unwritten when the peer's Close arrives are discarded.
+
 ### Native keepalive semantics
 
 Keepalive is driven by valid inbound activity, not a fixed cadence. After

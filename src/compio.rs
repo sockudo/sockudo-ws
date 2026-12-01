@@ -71,6 +71,18 @@ pub use ::compio::runtime;
 
 const DEFAULT_HIGH_WATER_MARK: usize = 64 * 1024;
 const DEFAULT_LOW_WATER_MARK: usize = 16 * 1024;
+
+/// Pending encoded bytes at which `feed` writes without waiting for `flush`.
+///
+/// Mirrors the Tokio sink: the smaller of `max_backpressure` and the high-water
+/// mark while coalescing, and every message when `write_coalescing` is off.
+fn feed_flush_threshold(config: &Config, high_water_mark: usize) -> usize {
+    if config.write_coalescing {
+        config.max_backpressure.min(high_water_mark)
+    } else {
+        0
+    }
+}
 const MAX_HEADER_SIZE: usize = 8192;
 const READ_RESERVE: usize = 8192;
 const MIN_READ_SPARE: usize = 4096;
@@ -103,6 +115,9 @@ enum ControlRequest {
 #[derive(Debug)]
 enum ApplicationRequest {
     Send(Message, oneshot::Sender<Result<()>>),
+    // Encoded behind earlier fed frames; written at the coalescing threshold,
+    // by the next Send/Flush/control write, or never if the peer closes first.
+    Feed(Message),
     Flush(oneshot::Sender<Result<()>>),
 }
 
@@ -1759,6 +1774,15 @@ where
                 }
             }
 
+            // Fed output goes out before waiting for transport input, so a
+            // feed-then-read request/reply cannot stall on unwritten bytes.
+            if !self.write_buf.is_empty()
+                && self.state == CompioStreamState::Open
+                && let Err(error) = self.flush().await
+            {
+                return Some(Err(error));
+            }
+
             // Accepted messages are drained before enforcing the new-I/O budget.
             // Every budget gets one nonwaiting post-expiry read, not one per next().
             if let Some(deadline) = self.closing_deadline
@@ -1931,6 +1955,33 @@ where
 
         self.protocol.encode_message(&msg, &mut self.write_buf)?;
         if let Err(error) = self.flush().await {
+            self.heartbeat.stop();
+            self.state = CompioStreamState::Closed;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Encode a message into the write buffer without writing it.
+    ///
+    /// Buffered frames are written together by the next [`flush`](Self::flush)
+    /// or `send`, before `next()` waits for transport input, or as soon as they
+    /// reach the coalescing threshold (the smaller of
+    /// [`Config::max_backpressure`] and the high-water mark; every message when
+    /// [`Config::write_coalescing`] is off). Feeding N messages and flushing
+    /// once costs one transport write instead of N. A Close message is sent
+    /// immediately, as by `send`.
+    pub async fn feed(&mut self, msg: Message) -> Result<()> {
+        if msg.is_close() {
+            return self.send(msg).await;
+        }
+        if self.state != CompioStreamState::Open {
+            return Err(Error::ConnectionClosed);
+        }
+        self.protocol.encode_message(&msg, &mut self.write_buf)?;
+        if self.write_buf.len() >= feed_flush_threshold(&self.config, self.high_water_mark)
+            && let Err(error) = self.flush().await
+        {
             self.heartbeat.stop();
             self.state = CompioStreamState::Closed;
             return Err(error);
@@ -2430,6 +2481,32 @@ impl<W> CompioSplitWriter<W> {
         rx.await.map_err(|_| self.current_error())?
     }
 
+    /// Queue a message without waiting for it to be written.
+    ///
+    /// Fed frames are encoded by the writer driver into one buffer and written
+    /// together by the next [`flush`](Self::flush) or `send`, or as soon as
+    /// they reach the coalescing threshold (the smaller of
+    /// [`Config::max_backpressure`] and 64 KiB; every message when
+    /// [`Config::write_coalescing`] is off). Feeding N messages and flushing
+    /// once costs one driver round trip and one transport write instead of N.
+    ///
+    /// Returning `Ok` means the message was queued, not written: a write or
+    /// encoding failure ends the connection and is reported by a later call.
+    /// Fed frames not yet written when the peer's Close arrives are discarded.
+    /// A Close message is sent immediately, as by `send`.
+    pub async fn feed(&mut self, msg: Message) -> Result<()> {
+        if msg.is_close() {
+            return self.send(msg).await;
+        }
+        if !self.shared.is_open() {
+            return Err(self.current_error());
+        }
+        self.application_tx
+            .send(ApplicationRequest::Feed(msg))
+            .await
+            .map_err(|_| self.current_error())
+    }
+
     /// Send a text message.
     pub async fn send_text(&mut self, text: impl Into<String>) -> Result<()> {
         self.send(Message::text(text)).await
@@ -2522,6 +2599,7 @@ async fn compio_split_writer_driver<W, E>(
     let mut timer = CompioDriverTimer::default();
     let mut local_close_sent = false;
     let mut write_buf = BytesMut::with_capacity(config.write_buffer_size);
+    let feed_threshold = feed_flush_threshold(&config, DEFAULT_HIGH_WATER_MARK);
     let mut last_synced_inbound_ms = 0u64;
     let mut deferred_control = None;
     let mut failed_request = None;
@@ -2590,7 +2668,7 @@ async fn compio_split_writer_driver<W, E>(
                     let received_ms =
                         received_at.saturating_duration_since(epoch).as_millis() as u64;
                     heartbeat.on_inbound(received_ms, None);
-                    write_buf.clear();
+                    // Fed frames already in `write_buf` go out ahead of the Pong.
                     encoder.encode_pong(&payload, &mut write_buf);
                     if let Err(error) = await_compio_write(
                         flush_bytes(&mut writer, &mut write_buf),
@@ -2647,7 +2725,7 @@ async fn compio_split_writer_driver<W, E>(
                         local_close_sent = true;
                         closing.begin();
                     }
-                    write_buf.clear();
+                    // Appends behind fed frames, so one write carries both in order.
                     let result = match encoder.encode_message(&message, &mut write_buf) {
                         Ok(()) => {
                             await_compio_write(
@@ -2674,8 +2752,34 @@ async fn compio_split_writer_driver<W, E>(
                     }
                     let _ = completion.send(Ok(()));
                 }
+                ApplicationRequest::Feed(message) => {
+                    if !shared.is_open() {
+                        continue;
+                    }
+                    debug_assert!(!message.is_close(), "Close is sent, never fed");
+                    if let Err(error) = encoder.encode_message(&message, &mut write_buf) {
+                        break CompioTerminalCause::from_error(&error);
+                    }
+                    if write_buf.len() >= feed_threshold
+                        && let Err(error) = await_compio_write(
+                            flush_bytes(&mut writer, &mut write_buf),
+                            &mut heartbeat,
+                            CompioWriteChannels {
+                                control: &mut control_rx,
+                                deferred: &mut deferred_control,
+                                cancel: &mut cancel_rx,
+                            },
+                            &shared,
+                            &mut closing,
+                            &mut timer,
+                            &mut last_synced_inbound_ms,
+                        )
+                        .await
+                    {
+                        break CompioTerminalCause::from_error(&error);
+                    }
+                }
                 ApplicationRequest::Flush(completion) => {
-                    write_buf.clear();
                     let result = await_compio_write(
                         flush_bytes(&mut writer, &mut write_buf),
                         &mut heartbeat,
@@ -2716,7 +2820,6 @@ async fn compio_split_writer_driver<W, E>(
                 match heartbeat.next_deadline() {
                     Some(Deadline::Ping(at)) if at <= now_ms => {
                         if let Some(payload) = heartbeat.ping_due(now_ms) {
-                            write_buf.clear();
                             let result =
                                 encoder.encode_message(&Message::Ping(payload), &mut write_buf);
                             if let Err(error) = result {
@@ -3197,6 +3300,15 @@ where
                 }
             }
 
+            // Fed output goes out before waiting for transport input, so a
+            // feed-then-read request/reply cannot stall on unwritten bytes.
+            if !self.write_buf.is_empty()
+                && self.state == CompioStreamState::Open
+                && let Err(error) = self.flush().await
+            {
+                return Some(Err(error));
+            }
+
             // Accepted messages are drained before enforcing the new-I/O budget.
             // Every budget gets one nonwaiting post-expiry read, not one per next().
             if let Some(deadline) = self.closing_deadline
@@ -3368,6 +3480,33 @@ where
 
         self.protocol.encode_message(&msg, &mut self.write_buf)?;
         if let Err(error) = self.flush().await {
+            self.heartbeat.stop();
+            self.state = CompioStreamState::Closed;
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Encode a message into the write buffer without writing it.
+    ///
+    /// Buffered frames are written together by the next [`flush`](Self::flush)
+    /// or `send`, before `next()` waits for transport input, or as soon as they
+    /// reach the coalescing threshold (the smaller of
+    /// [`Config::max_backpressure`] and the high-water mark; every message when
+    /// [`Config::write_coalescing`] is off). Feeding N messages and flushing
+    /// once costs one transport write instead of N. A Close message is sent
+    /// immediately, as by `send`.
+    pub async fn feed(&mut self, msg: Message) -> Result<()> {
+        if msg.is_close() {
+            return self.send(msg).await;
+        }
+        if self.state != CompioStreamState::Open {
+            return Err(Error::ConnectionClosed);
+        }
+        self.protocol.encode_message(&msg, &mut self.write_buf)?;
+        if self.write_buf.len() >= feed_flush_threshold(&self.config, self.high_water_mark)
+            && let Err(error) = self.flush().await
+        {
             self.heartbeat.stop();
             self.state = CompioStreamState::Closed;
             return Err(error);
@@ -3820,6 +3959,32 @@ impl<W> CompioCompressedSplitWriter<W> {
             .await
             .map_err(|_| self.current_error())?;
         rx.await.map_err(|_| self.current_error())?
+    }
+
+    /// Queue a message without waiting for it to be written.
+    ///
+    /// Fed frames are encoded by the writer driver into one buffer and written
+    /// together by the next [`flush`](Self::flush) or `send`, or as soon as
+    /// they reach the coalescing threshold (the smaller of
+    /// [`Config::max_backpressure`] and 64 KiB; every message when
+    /// [`Config::write_coalescing`] is off). Feeding N messages and flushing
+    /// once costs one driver round trip and one transport write instead of N.
+    ///
+    /// Returning `Ok` means the message was queued, not written: a write or
+    /// encoding failure ends the connection and is reported by a later call.
+    /// Fed frames not yet written when the peer's Close arrives are discarded.
+    /// A Close message is sent immediately, as by `send`.
+    pub async fn feed(&mut self, msg: Message) -> Result<()> {
+        if msg.is_close() {
+            return self.send(msg).await;
+        }
+        if !self.shared.is_open() {
+            return Err(self.current_error());
+        }
+        self.application_tx
+            .send(ApplicationRequest::Feed(msg))
+            .await
+            .map_err(|_| self.current_error())
     }
 
     /// Send a text message.
