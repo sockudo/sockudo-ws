@@ -106,6 +106,29 @@ fn send(c: &mut Criterion) {
             (writer, reader)
         }
     );
+    write_case!(
+        c,
+        runtime(),
+        Runtime::Compio,
+        Kind::PlainUnified,
+        feed,
+        |io, case: &write_cases::Case| {
+            let ws = sockudo_ws::CompioWebSocketStream::from_raw(io, case.role(), case.config());
+            (ws, ())
+        }
+    );
+    write_case!(
+        c,
+        runtime(),
+        Runtime::Compio,
+        Kind::PlainSplit,
+        feed,
+        |io, case: &write_cases::Case| {
+            let ws = sockudo_ws::CompioWebSocketStream::from_raw(io, case.role(), case.config());
+            let (reader, writer) = ws.split();
+            (writer, reader)
+        }
+    );
     #[cfg(feature = "permessage-deflate")]
     write_case!(
         c,
