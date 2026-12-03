@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Added `next_or(other)` to Compio `CompioWebSocketStream` and `CompioSplitReader`, returning `NextOr::Next` or `NextOr::Other`: races receiving against any future without losing data. `other` is polled first; when it wins while a transport read is in flight, the read is cancelled through Compio's `CancelToken` and awaited rather than dropped, so bytes already received stay buffered and an EOF or error is reported by the next receive. A plain `select!` over `next()` could lose a partial frame and desynchronize the stream
+- Added `next_into(alloc)` to Compio `CompioWebSocketStream` and `CompioSplitReader`, returning `Received::Binary(B)` or `Received::Message`: a final, uncompressed Binary frame's payload is read from the transport directly into the caller's `IoBufMut` (for example 4 KiB-aligned memory) and unmasked in place, removing the copy out of the receive buffer. Other messages are returned unchanged; messages are parsed one at a time in this mode so later Binary frames in the same read still use caller memory
+
 - Added `feed()` to Compio `CompioWebSocketStream`, `CompioCompressedWebSocketStream`, `CompioSplitWriter` and `CompioCompressedSplitWriter`: frames are encoded into one buffer and written by the next `flush()`/`send()` (or by unified `next()` before it waits for input), or at the smaller of `max_backpressure` and the 64 KiB high-water mark, matching Tokio `SinkExt::feed` batching. On split writers a fed message costs a queue send instead of a driver round trip plus a transport write, so N feeds and one flush cost one round trip and one write
 
 ## [3.1.1] - 2026-11-04

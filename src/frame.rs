@@ -305,6 +305,23 @@ pub struct PendingPayload {
 }
 
 impl FrameParser {
+    /// Whether the next byte of input starts a new frame: no partial header or
+    /// payload is held by the parser.
+    #[inline]
+    pub(crate) fn at_frame_boundary(&self) -> bool {
+        self.state == ParseState::Header && self.header_len == 0 && self.payload_ready == 0
+    }
+
+    #[inline]
+    pub(crate) fn expects_masked(&self) -> bool {
+        self.expect_masked
+    }
+
+    #[inline]
+    pub(crate) fn frame_limit(&self) -> usize {
+        self.max_frame_size
+    }
+
     /// Create a new frame parser
     pub fn new(max_frame_size: usize, expect_masked: bool) -> Self {
         Self {
