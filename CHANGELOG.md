@@ -7,7 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [3.2.0] - 2026-12-05
+
 ### Added
+
+- Added `send_batch(&[Message])` to Tokio `SplitWriter`, `CompressedSplitWriter` and the axum `WebSocketWriter`: consecutive messages are encoded into the sink buffer and written with one `write_all` and one `flush`, in order, instead of one write and flush per message. A Close in the slice is sent through `send` after the frames before it, so the closing handshake is unchanged; dropping a partially written batch terminates the connection like a cancelled `send`. The whole run is buffered before writing, so callers should bound the batch
 
 - Added `next_or(other)` to Compio `CompioWebSocketStream` and `CompioSplitReader`, returning `NextOr::Next` or `NextOr::Other`: races receiving against any future without losing data. `other` is polled first; when it wins while a transport read is in flight, the read is cancelled through Compio's `CancelToken` and awaited rather than dropped, so bytes already received stay buffered and an EOF or error is reported by the next receive. A plain `select!` over `next()` could lose a partial frame and desynchronize the stream
 - Added `next_into(alloc)` to Compio `CompioWebSocketStream` and `CompioSplitReader`, returning `Received::Binary(B)` or `Received::Message`: a final, uncompressed Binary frame's payload is read from the transport directly into the caller's `IoBufMut` (for example 4 KiB-aligned memory) and unmasked in place, removing the copy out of the receive buffer. Other messages are returned unchanged; messages are parsed one at a time in this mode so later Binary frames in the same read still use caller memory
@@ -574,7 +578,8 @@ ASCII fast-path strategy: Check if all bytes in a 16/32-byte chunk have high bit
 - Passes all 517 Autobahn test cases
 - Outperforms uWebSockets in benchmarks
 
-[Unreleased]: https://github.com/sockudo/sockudo-ws/compare/v3.1.1...HEAD
+[Unreleased]: https://github.com/sockudo/sockudo-ws/compare/v3.2.0...HEAD
+[3.2.0]: https://github.com/sockudo/sockudo-ws/compare/v3.1.1...v3.2.0
 [3.1.1]: https://github.com/sockudo/sockudo-ws/compare/v3.1.0...v3.1.1
 [3.1.0]: https://github.com/sockudo/sockudo-ws/compare/v3.0.0...v3.1.0
 [3.0.0]: https://github.com/sockudo/sockudo-ws/compare/v2.1.0...v3.0.0
