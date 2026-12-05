@@ -1812,6 +1812,46 @@ where
         Ok(())
     }
 
+    /// Encode consecutive non-Close messages into the sink buffer and write
+    /// them with one transport write and flush. A Close goes through `send`
+    /// after the frames before it, so the closing handshake is unchanged.
+    async fn send_batch(&self, msgs: &[Message]) -> Result<()> {
+        let mut rest = msgs;
+        while !rest.is_empty() {
+            let run = rest
+                .iter()
+                .position(Message::is_close)
+                .unwrap_or(rest.len());
+            if run == 0 {
+                self.send(rest[0].clone()).await?;
+                rest = &rest[1..];
+                continue;
+            }
+            let (frames, tail) = rest.split_at(run);
+            rest = tail;
+            if !self.shared.is_open() {
+                return Err(self.current_error());
+            }
+            let mut sink = self.sink.lock().await;
+            if self.shared.status.load(Ordering::Acquire) != SPLIT_OPEN {
+                return Err(self.current_error());
+            }
+            let result = sink
+                .write_application_frame(&self.shared, |encoder, buf| {
+                    for msg in frames {
+                        encoder.encode_message(msg, buf)?;
+                    }
+                    Ok(())
+                })
+                .await;
+            drop(sink);
+            if let Err(error) = result {
+                return Err(self.preferred_write_error(error));
+            }
+        }
+        Ok(())
+    }
+
     async fn flush(&self) -> Result<()> {
         if !self.shared.is_open() {
             return Err(self.current_error());
@@ -2160,6 +2200,21 @@ where
     /// through `timeout` or `select!` abandons the connection at this boundary.
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         self.core.send(msg).await
+    }
+
+    /// Send several messages with as few transport writes as possible.
+    ///
+    /// Consecutive non-Close messages are encoded into one buffer and written
+    /// with a single write and flush, in order. A Close in `msgs` is sent as by
+    /// [`Self::send`] after the frames before it; frames after a Close fail
+    /// like any send on a closing connection. Automatic Pong, Ping and Close
+    /// frames from the connection driver interleave only between batches.
+    ///
+    /// The whole run is buffered before writing, so callers should bound the
+    /// batch (by count or bytes). Cancellation behaves as for `send`: dropping
+    /// the future after it acquired the sink closes the connection.
+    pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<()> {
+        self.core.send_batch(msgs).await
     }
 
     /// Send a text message.
@@ -3744,6 +3799,21 @@ where
     /// the send future across `select!` if the connection must remain usable.
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         self.core.send(msg).await
+    }
+
+    /// Send several messages with as few transport writes as possible.
+    ///
+    /// Consecutive non-Close messages are encoded into one buffer and written
+    /// with a single write and flush, in order. A Close in `msgs` is sent as by
+    /// [`Self::send`] after the frames before it; frames after a Close fail
+    /// like any send on a closing connection. Automatic Pong, Ping and Close
+    /// frames from the connection driver interleave only between batches.
+    ///
+    /// The whole run is buffered before writing, so callers should bound the
+    /// batch (by count or bytes). Cancellation behaves as for `send`: dropping
+    /// the future after it acquired the sink closes the connection.
+    pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<()> {
+        self.core.send_batch(msgs).await
     }
 
     /// Send a text message

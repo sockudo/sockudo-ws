@@ -597,6 +597,16 @@ impl WebSocketWriter {
         }
     }
 
+    /// Send several messages with one transport write per run of non-Close
+    /// frames. See [`crate::SplitWriter::send_batch`].
+    pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<()> {
+        match &mut self.inner {
+            WebSocketWriterInner::Plain(writer) => writer.send_batch(msgs).await,
+            #[cfg(feature = "permessage-deflate")]
+            WebSocketWriterInner::Compressed(writer) => writer.send_batch(msgs).await,
+        }
+    }
+
     /// Send a text message
     pub async fn send_text(&mut self, text: impl Into<String>) -> Result<()> {
         self.send(Message::text(text)).await
