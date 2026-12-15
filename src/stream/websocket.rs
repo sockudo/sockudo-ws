@@ -1526,7 +1526,9 @@ enum ControlRequest {
 
 struct SplitShared {
     status: AtomicU8,
-    terminal_tx: watch::Sender<()>,
+    // The drain deadline is published once and retained across later wakeups.
+    terminal_tx: watch::Sender<Option<tokio::time::Instant>>,
+    close_timeout: u32,
     cancel: CancellationToken,
     /// Clock epoch shared by the reader and the writer driver
     epoch: super::clock::Instant,
@@ -1537,11 +1539,12 @@ struct SplitShared {
 }
 
 impl SplitShared {
-    fn new(closed: bool, tracks_inbound_activity: bool) -> Arc<Self> {
-        let (terminal_tx, _) = watch::channel(());
+    fn new(closed: bool, tracks_inbound_activity: bool, close_timeout: u32) -> Arc<Self> {
+        let (terminal_tx, _) = watch::channel(None);
         Arc::new(Self {
             status: AtomicU8::new(if closed { SPLIT_CLOSED } else { SPLIT_OPEN }),
             terminal_tx,
+            close_timeout,
             cancel: CancellationToken::new(),
             epoch: super::clock::Instant::now(),
             last_inbound_ms: AtomicU64::new(0),
@@ -1593,11 +1596,37 @@ impl SplitShared {
     // Called under the sink lock. A failed transport must never be flushed
     // again, even if the reader started closing during the write.
     fn write_failed(&self) {
-        if self.transition_from_open(SPLIT_DRAINING) {
-            self.terminal_tx.send_replace(());
-        } else {
+        // A reader observing DRAINING can borrow the deadline immediately:
+        // the watch write lock covers both the transition and the timestamp.
+        if self.close_timeout == 0
+            || !self.terminal_tx.send_if_modified(|deadline| {
+                if !self.transition_from_open(SPLIT_DRAINING) {
+                    return false;
+                }
+                *deadline = Some(
+                    tokio::time::Instant::now() + Duration::from_secs(self.close_timeout.into()),
+                );
+                true
+            })
+        {
             self.request_finish();
         }
+    }
+
+    fn drain_deadline(&self) -> tokio::time::Instant {
+        self.terminal_tx.borrow().expect("draining has a deadline")
+    }
+
+    #[inline]
+    fn read_stopped(&self) -> bool {
+        let status = self.status.load(Ordering::Acquire);
+        if status == SPLIT_DRAINING
+            && (self.cancel.is_cancelled() || tokio::time::Instant::now() >= self.drain_deadline())
+        {
+            self.request_finish();
+            return true;
+        }
+        status >= SPLIT_FINISHING
     }
 
     fn is_draining(&self) -> bool {
@@ -1612,7 +1641,7 @@ impl SplitShared {
             })
             .is_ok();
         if requested {
-            self.terminal_tx.send_replace(());
+            self.terminal_tx.send_modify(|_| {});
         }
         requested
     }
@@ -1626,7 +1655,7 @@ impl SplitShared {
             })
             .is_ok()
         {
-            self.terminal_tx.send_replace(());
+            self.terminal_tx.send_modify(|_| {});
         }
     }
 
@@ -1765,7 +1794,6 @@ struct SplitWriterCore<W, E> {
     sink: SharedSink<W, E>,
     control_tx: mpsc::Sender<ControlRequest>,
     shared: Arc<SplitShared>,
-    close_timeout: Duration,
 }
 
 impl<W, E> SplitWriterCore<W, E>
@@ -1786,7 +1814,7 @@ where
                 return Err(self.current_error().await);
             }
             let started = tokio::time::Instant::now();
-            if self.close_timeout.is_zero() {
+            if self.shared.close_timeout == 0 {
                 let Ok(mut sink) = self.sink.try_lock() else {
                     self.shared.request_finish();
                     self.shared.cancel.cancel();
@@ -1983,13 +2011,14 @@ impl SplitReadState {
         // The driver closes the queue when output fails. Previously accepted
         // controls still belong to the reader, including a valid prefix of a
         // batch that ended in a parse error.
-        if let Some(permit) = permit {
-            permit.send(request.clone());
-        } else if !before_parse_error
-            && !shared.is_draining()
+        if !before_parse_error
             && !matches!(request, ControlRequest::PeerClose(_))
+            && (shared.read_stopped() || (permit.is_none() && !shared.is_draining()))
         {
             return self.finish(shared).await;
+        }
+        if let Some(permit) = permit {
+            permit.send(request.clone());
         }
         Some(Ok(match request {
             ControlRequest::Ping(data, _) => Message::Ping(data),
@@ -2029,7 +2058,7 @@ pub struct SplitReader<S> {
     pending_parse_error: Option<Error>,
     read_state: SplitReadState,
     control_tx: mpsc::Sender<ControlRequest>,
-    terminal_rx: watch::Receiver<()>,
+    terminal_rx: watch::Receiver<Option<tokio::time::Instant>>,
     shared: Arc<SplitShared>,
 }
 
@@ -2064,6 +2093,7 @@ where
                 StreamState::Open | StreamState::ReadErrorPending
             ),
             self.heartbeat.tracks_inbound_activity(),
+            self.config.close_timeout,
         );
         // Splitting must not reopen application writes after a known parse error.
         // A preceding accepted Close still needs its automatic response.
@@ -2078,7 +2108,6 @@ where
         let sink: SharedSink<SplitTransport<S>, Protocol> = Arc::new(tokio::sync::Mutex::new(
             SplitSink::new(writer, writer_protocol, self.config.write_buffer_size),
         ));
-        let close_timeout = Duration::from_secs(self.config.close_timeout.into());
 
         tokio::spawn(split_writer_driver(
             transport,
@@ -2108,7 +2137,6 @@ where
                     sink,
                     control_tx,
                     shared,
-                    close_timeout,
                 },
             },
         )
@@ -2133,8 +2161,7 @@ where
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
             if !matches!(self.read_state, SplitReadState::Reading)
-                || (self.pending_parse_error.is_none()
-                    && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING)
+                || (self.pending_parse_error.is_none() && self.shared.read_stopped())
             {
                 return self
                     .read_state
@@ -2215,7 +2242,7 @@ where
                     // A terminal cause published while the read was pending wins
                     // over new bytes or an I/O error. Immediately ready reads do
                     // not need to register a terminal waiter.
-                    if self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING {
+                    if self.shared.read_stopped() {
                         continue;
                     }
                     match result {
@@ -2421,7 +2448,7 @@ async fn split_writer_driver<S, E>(
                 biased;
                 () = shared.cancel.cancelled() => {}
                 _ = terminal_rx.wait_for(|_| !shared.is_draining()) => {}
-                () = tokio::time::sleep(Duration::from_secs(config.close_timeout.into())) => {}
+                () = tokio::time::sleep_until(shared.drain_deadline()) => {}
             }
             shared.request_finish();
             break;
@@ -3569,7 +3596,7 @@ pub struct CompressedSplitReader<S> {
     pending_parse_error: Option<Error>,
     read_state: SplitReadState,
     control_tx: mpsc::Sender<ControlRequest>,
-    terminal_rx: watch::Receiver<()>,
+    terminal_rx: watch::Receiver<Option<tokio::time::Instant>>,
     shared: Arc<SplitShared>,
 }
 
@@ -3648,6 +3675,7 @@ where
                 StreamState::Open | StreamState::ReadErrorPending
             ),
             self.heartbeat.tracks_inbound_activity(),
+            self.config.close_timeout,
         );
         // Splitting must not reopen application writes after a known parse error.
         // A preceding accepted Close still needs its automatic response.
@@ -3665,7 +3693,6 @@ where
             writer_protocol,
             self.config.write_buffer_size,
         )));
-        let close_timeout = Duration::from_secs(self.config.close_timeout.into());
 
         tokio::spawn(split_writer_driver(
             transport,
@@ -3694,7 +3721,6 @@ where
                     sink,
                     control_tx,
                     shared,
-                    close_timeout,
                 },
             },
         )
@@ -3713,8 +3739,7 @@ where
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
             if !matches!(self.read_state, SplitReadState::Reading)
-                || (self.pending_parse_error.is_none()
-                    && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING)
+                || (self.pending_parse_error.is_none() && self.shared.read_stopped())
             {
                 return self
                     .read_state
@@ -3791,7 +3816,7 @@ where
                 result = self.reader.read_buf(&mut self.read_buf) => {
                     // A terminal cause published during this poll takes
                     // precedence over data, EOF and transport errors.
-                    if self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING {
+                    if self.shared.read_stopped() {
                         continue;
                     }
                     match result {
@@ -3939,7 +3964,7 @@ mod tests {
     fn split_activity_preserves_millisecond_precision_and_monotonicity() {
         let (clock, mock) = quanta::Clock::mock();
         quanta::with_clock(&clock, || {
-            let shared = SplitShared::new(false, true);
+            let shared = SplitShared::new(false, true, 1);
             mock.increment(Duration::from_micros(999));
             shared.note_inbound();
             assert_eq!(shared.last_inbound_ms.load(Ordering::Relaxed), 0);
@@ -3958,7 +3983,7 @@ mod tests {
             shared.note_inbound();
             assert_eq!(shared.last_inbound_ms.load(Ordering::Relaxed), 39);
 
-            let disabled = SplitShared::new(false, false);
+            let disabled = SplitShared::new(false, false, 1);
             mock.increment(Duration::from_secs(1));
             disabled.note_inbound();
             assert_eq!(disabled.last_inbound_ms.load(Ordering::Relaxed), 0);
@@ -4234,7 +4259,7 @@ mod tests {
             Protocol::new(Role::Server, 1024, 1024),
             64,
         );
-        let shared = SplitShared::new(false, true);
+        let shared = SplitShared::new(false, true, 1);
         shared.cancel.cancel();
         let mut encoded = false;
 
@@ -4268,7 +4293,7 @@ mod tests {
     #[tokio::test]
     async fn split_send_preserves_transport_error_while_draining() {
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let shared = SplitShared::new(false, true);
+        let shared = SplitShared::new(false, true, 1);
         let (control_tx, _control_rx) = mpsc::channel(1);
         let core = SplitWriterCore {
             sink: Arc::new(tokio::sync::Mutex::new(SplitSink::new(
@@ -4280,7 +4305,6 @@ mod tests {
             ))),
             control_tx,
             shared: shared.clone(),
-            close_timeout: Duration::from_secs(1),
         };
 
         let result = core.send(Message::text("payload")).await;
@@ -4294,7 +4318,7 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_flushed_close_does_not_abort_its_transport() {
         let (io, mut peer) = tokio::io::duplex(64);
-        let shared = SplitShared::new(false, true);
+        let shared = SplitShared::new(false, true, 1);
         let (control_tx, _control_rx) = mpsc::channel(2);
         // Leave room for the reserved start notification, then keep the final
         // LocalCloseSent notification pending after the frame is flushed.
@@ -4307,7 +4331,6 @@ mod tests {
             ))),
             control_tx,
             shared: shared.clone(),
-            close_timeout: Duration::from_secs(1),
         };
 
         {

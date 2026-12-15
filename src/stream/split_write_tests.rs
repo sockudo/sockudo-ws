@@ -181,7 +181,7 @@ async fn no_control_io_follows_a_failed_partial_send(#[case] eof: bool) {
 
     let calls = Arc::new(AtomicUsize::new(0));
     let (transport, writer) = SplitTransport::pair(PartialWrite(calls.clone()));
-    let shared = SplitShared::new(false, false);
+    let shared = SplitShared::new(false, false, 1);
     let sink = Arc::new(tokio::sync::Mutex::new(SplitSink::new(
         writer,
         Protocol::new(Role::Server, 1024, 1024),
@@ -256,7 +256,7 @@ impl Drop for FailingDuringDrop {
 async fn timeout_owns_the_cause_while_a_busy_sink_fails(#[case] cause: TerminalCause) {
     use super::{SplitShared, SplitSink, SplitTransport, timeout_close};
     use crate::{Config, Role, protocol::Protocol};
-    let shared = SplitShared::new(false, false);
+    let shared = SplitShared::new(false, false, 1);
     let io = tokio::io::join(FailingDuringDrop(shared.clone()), tokio::io::sink());
     let (transport, writer) = SplitTransport::pair(io);
     let sink = Arc::new(tokio::sync::Mutex::new(SplitSink::new(

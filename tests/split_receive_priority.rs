@@ -78,23 +78,30 @@ async fn failed_pong_wakes_reader_without_waiting_for_peer_eof() {
     assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
 }
 
-#[cfg_attr(not(feature = "test-util"), ignore = "requires test-util clock")]
 #[tokio::test(start_paused = true)]
 async fn abandoned_drain_releases_transport_at_close_timeout() {
     let (input, mut peer) = tokio::io::duplex(64);
     let (output, other) = tokio::io::duplex(64);
     drop(other);
     let io = tokio::io::join(input, output);
-    let config = Config::builder().close_timeout(1).build();
+    let config = Config::builder()
+        .auto_ping(false)
+        .idle_timeout(0)
+        .close_timeout(1)
+        .build();
     let (mut reader, writer) = WebSocketStream::client(io, config).split();
 
     peer.write_all(b"\x89\x00\x82\x01x").await.unwrap();
     assert!(reader.next().await.unwrap().unwrap().is_ping());
-    tokio::task::yield_now().await;
-    assert!(writer.is_closed());
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !writer.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     peer.write_all(b"\x82\x01y").await.unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(2)).await;
-    tokio::task::yield_now().await;
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
     assert!(peer.write_all(b"\x82\x01z").await.is_err());
     assert!(reader.next().await.is_none());
 }
@@ -187,7 +194,6 @@ async fn failed_application_send_preserves_complete_tls_records() {
     assert!(reader.next().await.is_none());
 }
 
-#[cfg_attr(not(feature = "test-util"), ignore = "requires test-util clock")]
 #[tokio::test(start_paused = true)]
 async fn failed_flush_starts_drain_deadline_on_idle_driver() {
     let (input, mut peer) = tokio::io::duplex(64);
@@ -325,6 +331,65 @@ async fn failed_pong_preserves_controls_before_a_parse_error() {
     assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
     assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"2");
     assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"a");
+    assert!(matches!(
+        reader.next().await,
+        Some(Err(Error::InvalidFrame(_)))
+    ));
+    assert!(reader.next().await.is_none());
+}
+
+#[rstest::rstest]
+#[case::zero(0)]
+#[case::late_driver(1)]
+#[tokio::test(start_paused = true)]
+async fn drain_budget_starts_at_write_failure(#[case] seconds: u32) {
+    use std::time::Duration;
+
+    let (io, mut peer) = tokio::io::duplex(64);
+    let config = Config::builder()
+        .auto_ping(false)
+        .idle_timeout(0)
+        .close_timeout(seconds)
+        .build();
+    let (mut reader, mut writer) = WebSocketStream::client(io, config).split();
+    peer.write_all(b"\x82\x01a\x82\x01b").await.unwrap();
+    drop(peer);
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"a");
+    tokio::time::advance(Duration::from_micros(500)).await;
+    let mut send = std::pin::pin!(writer.send_text("fail"));
+    if seconds == 0 {
+        // No driver turn yet. Even buffered input must be unavailable.
+        assert!(futures_util::poll!(&mut send).is_pending());
+        assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
+        assert!(send.await.is_err());
+    } else {
+        assert!(send.await.is_err());
+        // Move time before the driver handles the failure.
+        tokio::time::advance(Duration::from_secs(2)).await;
+    }
+    assert!(reader.next().await.is_none());
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[tokio::test(start_paused = true)]
+async fn drain_expiry_preserves_the_prefix_of_an_already_parsed_error() {
+    let (io, mut peer) = tokio::io::duplex(64);
+    let config = Config::builder()
+        .auto_ping(false)
+        .idle_timeout(0)
+        .close_timeout(1)
+        .build();
+    let (mut reader, mut writer) =
+        sockudo_ws::CompressedWebSocketStream::client(io, config, Default::default()).split();
+    peer.write_all(b"\x82\x01a\x89\x01p\x82\x01b\x83\x00")
+        .await
+        .unwrap();
+    drop(peer);
+    assert!(writer.send_text("fail").await.is_err());
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"a");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(reader.next().await.unwrap().unwrap().is_ping());
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"b");
     assert!(matches!(
         reader.next().await,
         Some(Err(Error::InvalidFrame(_)))

@@ -110,7 +110,7 @@ async fn compressed_split_terminal_published_during_read_takes_priority(
 #[case::heartbeat(TerminalCause::HeartbeatTimeout)]
 #[test]
 fn split_keeps_first_terminal_cause(#[case] first: TerminalCause) {
-    let shared = SplitShared::new(false, false);
+    let shared = SplitShared::new(false, false, 1);
     shared.terminate(first);
 
     for later in [
