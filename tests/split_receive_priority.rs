@@ -98,3 +98,115 @@ async fn abandoned_drain_releases_transport_at_close_timeout() {
     assert!(peer.write_all(b"\x82\x01z").await.is_err());
     assert!(reader.next().await.is_none());
 }
+
+#[cfg_attr(not(feature = "test-util"), ignore = "requires test-util clock")]
+#[tokio::test(start_paused = true)]
+async fn failed_automatic_ping_preserves_unread_data() {
+    let (io, mut peer) = tokio::io::duplex(64);
+    let config = Config::builder().ping_interval(1).idle_timeout(0).build();
+    let (mut reader, writer) = WebSocketStream::client(io, config).split();
+    peer.write_all(b"\x82\x01x").await.unwrap();
+    drop(peer);
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(writer.is_closed());
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"x");
+    assert!(reader.next().await.is_none());
+}
+
+#[tokio::test]
+async fn failed_batch_wakes_reader_and_rejects_further_writes() {
+    let (input, mut peer) = tokio::io::duplex(64);
+    let (output, other) = tokio::io::duplex(64);
+    drop(other);
+    let io = tokio::io::join(input, output);
+    let (mut reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    peer.write_all(b"\x82\x01x").await.unwrap();
+    let frame = sockudo_ws::Message::text("ping");
+    assert!(writer.send_batch(&[frame]).await.is_err());
+    assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"x");
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(1), reader.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[cfg(feature = "rustls-webpki-roots")]
+#[tokio::test]
+async fn failed_application_send_preserves_complete_tls_records() {
+    use std::sync::Arc;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.der().clone()], key.into())
+        .unwrap();
+    let client = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let acceptor = TlsAcceptor::from(Arc::new(server));
+    let connector = TlsConnector::from(Arc::new(client));
+    let (a, b) = tokio::io::duplex(65536);
+    let (client, server) = tokio::join!(
+        connector.connect("localhost".try_into().unwrap(), a),
+        acceptor.accept(b)
+    );
+    let mut peer = server.unwrap();
+    peer.write_all(b"\x82\x01a").await.unwrap();
+    peer.flush().await.unwrap();
+    peer.write_all(b"\x82\x01b\x82\x02z").await.unwrap();
+    peer.flush().await.unwrap();
+    drop(peer);
+
+    let (mut reader, mut writer) =
+        WebSocketStream::client(client.unwrap(), Config::default()).split();
+    assert!(
+        writer
+            .send(sockudo_ws::Message::text("ping"))
+            .await
+            .is_err()
+    );
+    for byte in *b"ab" {
+        assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), &[byte]);
+    }
+    assert!(matches!(
+        reader.next().await,
+        Some(Err(Error::ConnectionClosed))
+    ));
+    assert!(reader.next().await.is_none());
+}
+
+#[cfg_attr(not(feature = "test-util"), ignore = "requires test-util clock")]
+#[tokio::test(start_paused = true)]
+async fn failed_flush_starts_drain_deadline_on_idle_driver() {
+    let (input, mut peer) = tokio::io::duplex(64);
+    let (output, other) = tokio::io::duplex(64);
+    let mut buffered = tokio::io::BufWriter::new(output);
+    buffered.write_all(b"pending").await.unwrap();
+    drop(other);
+    let config = Config::builder()
+        .close_timeout(1)
+        .auto_ping(false)
+        .idle_timeout(0)
+        .build();
+    let (mut reader, mut writer) =
+        WebSocketStream::client(tokio::io::join(input, buffered), config).split();
+    tokio::task::yield_now().await;
+    peer.write_all(b"\x82\x01x").await.unwrap();
+    assert!(writer.flush().await.is_err());
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"x");
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    assert!(peer.write_all(b"\x82\x01y").await.is_err());
+    assert!(reader.next().await.is_none());
+}

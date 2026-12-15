@@ -221,7 +221,7 @@ async fn handle(stream: TcpStream) {
 - **Serialized writes** - application and control frames share an async sink mutex to preserve frame boundaries
 - **Control frame coordination** - Ping/Pong/Close requests use a bounded mpsc channel and a connection driver
 
-If an automatic Pong write fails on an open Tokio split connection, further writes are rejected. Keep polling `next()` to receive complete messages already buffered or immediately readable. Draining ends when a read would wait, on a terminal condition, or when the driver's `close_timeout` expires. Dropping either half still cancels the connection.
+If a transport write or flush fails on an open Tokio split connection, further writes are rejected. This includes application messages and automatic Ping and Pong frames. Keep polling `next()` to receive complete messages already buffered or immediately readable. Draining ends when a read would wait, on a terminal condition, or when the driver's `close_timeout` expires. Dropping either half still cancels the connection.
 
 ### HTTP/1.1 Custom Headers
 
