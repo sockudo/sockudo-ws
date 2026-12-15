@@ -1583,10 +1583,13 @@ impl SplitShared {
         ) && !self.cancel.is_cancelled()
     }
 
-    fn begin_read_error(&self) {
-        if !self.transition_from_open(SPLIT_READ_ERROR_PENDING) && self.is_draining() {
-            self.request_finish();
+    // A timeout may claim the connection while a frame is being decoded.
+    // Only an accepted Close or parse error can take precedence over release.
+    fn accept_read_end(&self, next: u8) -> bool {
+        if self.transition_from_open(next) || self.is_local_closing() {
+            return true;
         }
+        self.is_draining() && !self.read_stopped() && self.request_finish()
     }
 
     fn is_local_closing(&self) -> bool {
@@ -2025,9 +2028,6 @@ impl SplitReadState {
             ControlRequest::Pong(data, _) => Message::Pong(data),
             ControlRequest::PeerClose(reason) => {
                 *self = Self::PeerClosed;
-                if shared.is_draining() {
-                    shared.request_finish();
-                }
                 Message::Close(reason)
             }
             _ => unreachable!("only received control frames are delivered"),
@@ -2195,8 +2195,9 @@ where
                         message
                     }
                     Err(error) => {
-                        self.pending_parse_error = Some(error);
-                        self.shared.begin_read_error();
+                        if self.shared.accept_read_end(SPLIT_READ_ERROR_PENDING) {
+                            self.pending_parse_error = Some(error);
+                        }
                         None
                     }
                 }
@@ -2204,12 +2205,19 @@ where
                 None
             };
 
+            if self.pending_parse_error.is_none() && self.shared.read_stopped() {
+                continue;
+            }
             if let Some(msg) = message {
                 let request = match msg {
                     Message::Ping(data) => ControlRequest::Ping(data, super::clock::Instant::now()),
                     Message::Pong(data) => ControlRequest::Pong(data, super::clock::Instant::now()),
                     Message::Close(reason) => {
-                        self.shared.transition_from_open(SPLIT_PEER_CLOSING);
+                        if self.pending_parse_error.is_none()
+                            && !self.shared.accept_read_end(SPLIT_PEER_CLOSING)
+                        {
+                            continue;
+                        }
                         self.pending_ping_batch.clear();
                         self.pending_parse_error = None;
                         self.read_buf.clear();
@@ -3756,7 +3764,11 @@ where
                     Message::Ping(data) => ControlRequest::Ping(data, super::clock::Instant::now()),
                     Message::Pong(data) => ControlRequest::Pong(data, super::clock::Instant::now()),
                     Message::Close(reason) => {
-                        self.shared.transition_from_open(SPLIT_PEER_CLOSING);
+                        if self.pending_parse_error.is_none()
+                            && !self.shared.accept_read_end(SPLIT_PEER_CLOSING)
+                        {
+                            continue;
+                        }
                         self.pending_messages.clear();
                         self.pending_parse_error = None;
                         self.read_buf.clear();
@@ -3794,23 +3806,19 @@ where
                         if accepted_fragment {
                             self.shared.note_inbound();
                         }
-                        self.pending_messages.reverse();
-                        if !self.pending_messages.is_empty() {
-                            continue;
-                        }
                     }
                     Err(error) => {
-                        self.pending_messages.reverse();
-                        self.pending_parse_error = Some(error);
-                        self.shared.begin_read_error();
-                        continue;
+                        if self.shared.accept_read_end(SPLIT_READ_ERROR_PENDING) {
+                            self.pending_parse_error = Some(error);
+                        }
                     }
                 }
+                self.pending_messages.reverse();
+                continue;
             }
 
             self.read_window.prepare(&mut self.read_buf, false);
 
-            let mut accepted_fragment = false;
             tokio::select! {
                 biased;
                 result = self.reader.read_buf(&mut self.read_buf) => {
@@ -3825,22 +3833,7 @@ where
                         }
                         Ok(read) => {
                             self.read_window.record_read(self.read_buf.len(), read);
-                            match self
-                                .protocol
-                                .process_into_with_activity(&mut self.read_buf, &mut self.pending_messages, &mut accepted_fragment)
-                            {
-                                Ok(()) => {
-                                    if accepted_fragment {
-                                        self.shared.note_inbound();
-                                    }
-                                    self.pending_messages.reverse();
-                                },
-                                Err(error) => {
-                                    self.pending_messages.reverse();
-                                    self.pending_parse_error = Some(error);
-                                    self.shared.begin_read_error();
-                                }
-                            }
+                            self.has_unprocessed_read_data = true;
                         },
                         Err(error) => {
                             if self.shared.request_finish() {

@@ -104,6 +104,17 @@ async fn compressed_split_terminal_published_during_read_takes_priority(
     assert!(reader.next().await.is_none());
 }
 
+#[test]
+fn a_reserved_timeout_precedes_newly_decoded_read_errors_and_close() {
+    let shared = SplitShared::new(false, false, 1);
+    assert!(shared.transition_from_open(SPLIT_FINISHING));
+    assert!(!shared.accept_read_end(SPLIT_READ_ERROR_PENDING));
+    assert!(!shared.accept_read_end(SPLIT_PEER_CLOSING));
+    shared.terminate(TerminalCause::IdleTimeout);
+    assert!(!shared.accept_read_end(SPLIT_READ_ERROR_PENDING));
+    assert!(!shared.accept_read_end(SPLIT_PEER_CLOSING));
+}
+
 #[rstest::rstest]
 #[case::closed(TerminalCause::ConnectionClosed)]
 #[case::idle(TerminalCause::IdleTimeout)]
