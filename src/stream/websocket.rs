@@ -2149,15 +2149,20 @@ where
 {
     /// Receive the next message.
     ///
-    /// Newly read frames are parsed only until one message is accepted. Later
-    /// frames, including malformed ones, remain undiscovered until another
-    /// call. Writes remain allowed until a read error is discovered; a terminal
-    /// heartbeat or idle timeout takes precedence over an unparsed tail.
-    /// Messages and errors already parsed before splitting keep their order.
-    /// Cancelling a pending call retains parser and fragment state.
+    /// Newly read frames are parsed through one message at a time. A terminal
+    /// idle or heartbeat timeout takes precedence over an unparsed tail and
+    /// is reported once. Cancelling a pending call retains parser and fragment
+    /// state. Ping and Pong frames remain visible to the application.
     ///
-    /// Ping and Pong frames remain visible after their automatic state-machine
-    /// processing. A terminal heartbeat/idle cause is yielded once as an error.
+    /// If a transport write or flush fails on an open connection, keep both
+    /// halves alive and poll until `None` to drain complete, immediately
+    /// readable messages. Draining stops at a read that would wait, EOF, a
+    /// read error, a peer Close, or [`Config::close_timeout`] from the write
+    /// failure. Zero disables draining. Dropping either half cancels it.
+    ///
+    /// A detected parse error, including one carried over from before splitting,
+    /// follows its valid prefix even after transport release. A peer Close ends
+    /// delivery and suppresses any later frames or error.
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
             if !matches!(self.read_state, SplitReadState::Reading)
@@ -2278,7 +2283,9 @@ where
         }
     }
 
-    /// Check whether the connection is closing or closed.
+    /// Check whether the connection is closing or closed. This can be true
+    /// while draining and false while a parse error is pending. Use
+    /// [`Self::next`] until `None` to consume all remaining messages.
     pub fn is_closed(&self) -> bool {
         matches!(self.read_state, SplitReadState::Done)
             || (self.pending_parse_error.is_none() && !self.shared.is_open())
@@ -2308,6 +2315,11 @@ where
     /// does not abort the transport.
     /// Use a retained send future when racing it with other work; dropping it
     /// through `timeout` or `select!` abandons the connection at this boundary.
+    ///
+    /// A transport failure on an open connection stops further writes.
+    /// Keep this handle alive to let the reader drain ready input as described
+    /// in [`SplitReader::next`]. Explicit Close, cancellation and encoding
+    /// failures do not start a drain.
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         self.core.send(msg).await
     }
@@ -2321,8 +2333,8 @@ where
     /// frames from the connection driver interleave only between batches.
     ///
     /// The whole run is buffered before writing, so callers should bound the
-    /// batch (by count or bytes). Cancellation behaves as for `send`: dropping
-    /// the future after it acquired the sink closes the connection.
+    /// batch (by count or bytes). Cancellation and draining after a transport
+    /// failure follow [`Self::send`].
     pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<()> {
         self.core.send_batch(msgs).await
     }
@@ -2352,12 +2364,14 @@ where
             .await
     }
 
-    /// Flush the transport.
+    /// Flush the transport. A failure on an open connection stops writes
+    /// and allows the same bounded drain as [`Self::send`].
     pub async fn flush(&mut self) -> Result<()> {
         self.core.flush().await
     }
 
-    /// Check whether the connection is closing or closed.
+    /// Check whether the connection is closing or closed. This includes
+    /// draining, when the reader may still have messages to deliver.
     pub fn is_closed(&self) -> bool {
         self.core.is_closed()
     }
@@ -2770,8 +2784,8 @@ where
             let _ = bounded_shutdown_until(&mut stream, deadline).await;
         }
         guard.buf.clear();
-        // Keep both the frame lock and transport lock until the stream is gone
-        // and the typed cause is visible to queued senders and readers.
+        // Keep the sink locked until the stream is gone and the typed cause
+        // is visible to queued senders and readers.
         transport.finish_close(stream, || shared.terminate(cause));
     } else {
         // A held sink may contain a partial frame. Do not append Close to it.
@@ -3586,8 +3600,7 @@ where
 /// The read half of a split compressed WebSocket stream
 ///
 /// Created by calling `split()` on a `CompressedWebSocketStream`.
-/// This half owns the read side of the TCP stream and can operate
-/// completely independently from the write half.
+/// This half owns the decoder and shares the transport with the writer.
 #[cfg(feature = "permessage-deflate")]
 pub struct CompressedSplitReader<S> {
     /// Read half of the underlying stream
@@ -3611,8 +3624,7 @@ pub struct CompressedSplitReader<S> {
 /// The write half of a split compressed WebSocket stream
 ///
 /// Created by calling `split()` on a `CompressedWebSocketStream`.
-/// This half owns the write side of the TCP stream and can operate
-/// completely independently from the read half.
+/// Application and control frames share the encoder and transport writer.
 #[cfg(feature = "permessage-deflate")]
 pub struct CompressedSplitWriter<S> {
     core: SplitWriterCore<SplitTransport<S>, crate::protocol::CompressedWriterProtocol>,
@@ -3661,14 +3673,14 @@ where
     /// ```ignore
     /// let (mut reader, mut writer) = compressed_ws.split();
     ///
-    /// // Read in one task - NEVER blocks writer
+    /// // Receive in a separate task.
     /// tokio::spawn(async move {
     ///     while let Some(msg) = reader.next().await {
     ///         println!("Got: {:?}", msg);
     ///     }
     /// });
     ///
-    /// // Write in another - NEVER blocks reader
+    /// // Send in the current task.
     /// writer.send(Message::Text("Hello".into())).await?;
     /// ```
     pub fn split(self) -> (CompressedSplitReader<S>, CompressedSplitWriter<S>) {
@@ -3740,10 +3752,12 @@ impl<S> CompressedSplitReader<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    /// Receive the next message
+    /// Receive the next message. A read can decode a batch of messages.
     ///
-    /// Returns `None` when the connection is closed.
-    /// This method NEVER blocks the writer - true concurrent I/O!
+    /// After a transport write failure, keep both halves alive and poll until
+    /// `None` to drain ready input. The limits in [`SplitReader::next`] apply.
+    /// If decoding found a parse error, the valid prefix and error remain
+    /// deliverable in order after release. A peer Close ends delivery.
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
             if !matches!(self.read_state, SplitReadState::Reading)
@@ -3852,6 +3866,9 @@ where
         }
     }
 
+    /// Check whether the connection is closing or closed. This can be true
+    /// while draining and false while a parse error is pending. Use
+    /// [`Self::next`] until `None` to consume all remaining messages.
     pub fn is_closed(&self) -> bool {
         matches!(self.read_state, SplitReadState::Done)
             || (self.pending_parse_error.is_none() && !self.shared.is_open())
@@ -3876,6 +3893,11 @@ where
     /// the frame or compression state may already have advanced.
     /// Zero transport progress does not make cancellation recoverable. Retain
     /// the send future across `select!` if the connection must remain usable.
+    ///
+    /// A transport failure on an open connection stops further writes.
+    /// Keep this handle alive to let the reader drain ready input as described
+    /// in [`SplitReader::next`]. Explicit Close, cancellation and encoding
+    /// failures do not start a drain.
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         self.core.send(msg).await
     }
@@ -3889,8 +3911,8 @@ where
     /// frames from the connection driver interleave only between batches.
     ///
     /// The whole run is buffered before writing, so callers should bound the
-    /// batch (by count or bytes). Cancellation behaves as for `send`: dropping
-    /// the future after it acquired the sink closes the connection.
+    /// batch (by count or bytes). Cancellation and draining after a transport
+    /// failure follow [`Self::send`].
     pub async fn send_batch(&mut self, msgs: &[Message]) -> Result<()> {
         self.core.send_batch(msgs).await
     }
@@ -3920,12 +3942,14 @@ where
             .await
     }
 
-    /// Check whether the connection is closing or closed.
+    /// Check whether the connection is closing or closed. This includes
+    /// draining, when the reader may still have messages to deliver.
     pub fn is_closed(&self) -> bool {
         self.core.is_closed()
     }
 
-    /// Flush the transport.
+    /// Flush the transport. A failure on an open connection stops writes
+    /// and allows the same bounded drain as [`Self::send`].
     pub async fn flush(&mut self) -> Result<()> {
         self.core.flush().await
     }

@@ -555,7 +555,8 @@ enum WebSocketReaderInner {
 impl WebSocketReader {
     /// Receive the next message
     ///
-    /// Returns `None` when the connection is closed.
+    /// After a transport write failure, keep both halves alive and poll until
+    /// `None` to drain ready input. See [`crate::SplitReader::next`].
     pub async fn next(&mut self) -> Option<Result<Message>> {
         match &mut self.inner {
             WebSocketReaderInner::Plain(reader) => reader.next().await,
@@ -564,7 +565,8 @@ impl WebSocketReader {
         }
     }
 
-    /// Check if the connection is closed
+    /// Check whether the connection is closing or closed. Ready messages may
+    /// remain available through [`Self::next`] during draining.
     pub fn is_closed(&self) -> bool {
         match &self.inner {
             WebSocketReaderInner::Plain(reader) => reader.is_closed(),
@@ -588,7 +590,8 @@ enum WebSocketWriterInner {
 }
 
 impl WebSocketWriter {
-    /// Send a message
+    /// Send a message. See [`crate::SplitWriter::send`] for cancellation
+    /// and draining after transport failures.
     pub async fn send(&mut self, msg: Message) -> Result<()> {
         match &mut self.inner {
             WebSocketWriterInner::Plain(writer) => writer.send(msg).await,
@@ -627,7 +630,7 @@ impl WebSocketWriter {
             .await
     }
 
-    /// Check if the connection is closed
+    /// Returns true during closing and draining, even if input remains.
     pub fn is_closed(&self) -> bool {
         match &self.inner {
             WebSocketWriterInner::Plain(writer) => writer.is_closed(),
@@ -636,7 +639,7 @@ impl WebSocketWriter {
         }
     }
 
-    /// Flush any pending data
+    /// Flush pending data. See [`crate::SplitWriter::flush`] for failure handling.
     pub async fn flush(&mut self) -> Result<()> {
         match &mut self.inner {
             WebSocketWriterInner::Plain(writer) => writer.flush().await,

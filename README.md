@@ -221,7 +221,9 @@ async fn handle(stream: TcpStream) {
 - **Serialized writes** - application and control frames share an async sink mutex to preserve frame boundaries
 - **Control frame coordination** - Ping/Pong/Close requests use a bounded mpsc channel and a connection driver
 
-If a transport write or flush fails on an open Tokio split connection, further writes are rejected. This includes application messages and automatic Ping and Pong frames. Keep polling `next()` to receive complete messages already buffered or immediately readable. Draining ends when a read would wait, on a terminal condition, or when the driver's `close_timeout` expires. Dropping either half still cancels the connection.
+If a transport write or flush fails on an open Tokio split connection, all further writes stop, including automatic Ping and Pong frames. **Keep both halves alive and poll `reader.next()` until it returns `None`** to receive complete messages already buffered or immediately readable. Either half can report `is_closed() == true` while messages remain. Dropping either half cancels the connection.
+
+Draining ends at the first read that would wait, EOF, a read error, a peer Close, or `close_timeout` measured from the write failure. Zero disables draining. Once the reader has detected a parse error, it still delivers the valid prefix in order and reports the error once, even after transport release. An accepted Close ends delivery and discards any later frames or error. Explicit Close writes, encoding failures and cancelled partial sends do not start a drain.
 
 ### HTTP/1.1 Custom Headers
 
@@ -796,7 +798,7 @@ let config = Config::builder()
 | `pong_timeout` | 10s | Matching Pong deadline after Ping flush (0 = no deadline and no second Ping until a match) |
 | `pong_timeout_close_code` | 1001 | Close code for a missed Pong |
 | `pong_timeout_close_reason` | `Pong reply not received in time` | Close reason for a missed Pong |
-| `close_timeout` | 5s | Bound for Close handling; Tokio split `close()` includes waiting for the shared sink (0 = one immediate attempt without waiting) |
+| `close_timeout` | 5s | Bounds Close handling and Tokio split draining after write failure. Split `close()` includes waiting for the sink. Zero allows one immediate Close attempt and disables draining |
 | `write_buffer_size` | 16KB | Cork buffer size |
 | `read_buffer_size` | 64KB | Receive buffer allocated per connection; lower it for many mostly idle connections |
 
@@ -1079,7 +1081,7 @@ let (reader, writer) = ws.split();
 
 // SplitReader - owns decoding and reports shared terminal state
 reader.next().await  // Receive message
-reader.is_closed()   // Check if closed (non-blocking)
+reader.is_closed()   // Closing or closed. Keep reading until None to drain.
 
 // SplitWriter - application writes serialized with the control driver
 writer.send(msg).await?;

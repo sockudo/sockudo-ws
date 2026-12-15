@@ -560,6 +560,9 @@ pub struct Config {
     /// the transport (default: 5 seconds). A Tokio split `close()` starts this
     /// budget when local closing begins, including time waiting for the shared
     /// sink. Zero makes that path try the sink and write once without waiting.
+    /// On an open Tokio split connection, a transport write or flush failure
+    /// starts a separate drain budget of this duration. Zero disables draining.
+    ///
     /// Unified streams start one absolute budget when a local Close is queued
     /// or a peer Close is received. It covers Close/control writes, waiting for
     /// the peer Close, and transport shutdown; incoming traffic never resets it.
@@ -769,7 +772,9 @@ impl ConfigBuilder {
         self
     }
 
-    /// Set the bounded Close flush/shutdown deadline in seconds.
+    /// Set the Close budget in seconds. This also bounds Tokio split draining
+    /// after a transport write failure. Zero disables that drain.
+    /// See [`Config::close_timeout`].
     pub fn close_timeout(mut self, seconds: u32) -> Self {
         self.config.close_timeout = seconds;
         self

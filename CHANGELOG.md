@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Tokio split readers can drain immediately available input after a transport write or flush fails on an open connection. Keep both halves alive and call `next()` until it returns `None`. The drain uses `close_timeout` from the failure and is disabled at zero.
+- The Tokio split driver releases the transport after a read I/O error or when splitting an already closed stream, even while both handles remain alive.
+
+### Fixed
+
+- Prevented automatic frames and shutdown flushes after a failed split write. Idle and heartbeat timeouts that claim the connection first retain their error through transport release.
+- Stopped Tokio split delivery at the first peer Close and preserved control frames before a detected parse error when output fails.
+
 ## [3.2.0] - 2026-12-05
 
 ### Added
