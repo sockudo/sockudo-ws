@@ -1627,9 +1627,7 @@ impl SplitShared {
     #[inline]
     fn read_stopped(&self) -> bool {
         let status = self.status.load(Ordering::Acquire);
-        if status == SPLIT_DRAINING
-            && (self.cancel.is_cancelled() || tokio::time::Instant::now() >= self.drain_deadline())
-        {
+        if status == SPLIT_DRAINING && tokio::time::Instant::now() >= self.drain_deadline() {
             self.request_finish();
             return true;
         }
@@ -1651,6 +1649,26 @@ impl SplitShared {
             self.terminal_tx.send_modify(|_| {});
         }
         requested
+    }
+
+    fn cancel_connection(&self) {
+        // Stop new I/O before waking operations that already hold the sink.
+        self.request_finish();
+        self.cancel.cancel();
+    }
+
+    // Closing includes acquiring the sink as well as flushing and shutting
+    // down the stream. Dropping a half interrupts any of those waits.
+    async fn close_until<F: Future>(
+        &self,
+        deadline: tokio::time::Instant,
+        work: F,
+    ) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            () = self.cancel.cancelled() => None,
+            result = tokio::time::timeout_at(deadline, work) => result.ok(),
+        }
     }
 
     fn terminate(&self, cause: TerminalCause) {
@@ -1790,8 +1808,7 @@ struct SplitSendGuard<'a> {
 impl Drop for SplitSendGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.shared.request_finish();
-            self.shared.cancel.cancel();
+            self.shared.cancel_connection();
         }
     }
 }
@@ -1805,10 +1822,7 @@ struct SplitWriterCore<W, E> {
 
 impl<W, E> Drop for SplitWriterCore<W, E> {
     fn drop(&mut self) {
-        // Publish before cancellation so the reader can decide whether to
-        // hand off a control frame without locking the cancellation token.
-        self.shared.request_finish();
-        self.shared.cancel.cancel();
+        self.shared.cancel_connection();
     }
 }
 
@@ -1832,8 +1846,7 @@ where
             let started = tokio::time::Instant::now();
             if self.shared.close_timeout == 0 {
                 let Ok(mut sink) = self.sink.try_lock() else {
-                    self.shared.request_finish();
-                    self.shared.cancel.cancel();
+                    self.shared.cancel_connection();
                     return Err(Error::ConnectionClosed);
                 };
                 // Keep zero-timeout behavior independent of which runtime task
@@ -2313,7 +2326,7 @@ where
 
 impl<S> Drop for SplitReader<S> {
     fn drop(&mut self) {
-        self.shared.cancel.cancel();
+        self.shared.cancel_connection();
     }
 }
 
@@ -2463,6 +2476,18 @@ impl<S> SplitDriver<S> {
             },
         }
     }
+
+    // Called with the sink locked, after a Close exchange or its deadline.
+    async fn finish_handshake(&self, deadline: tokio::time::Instant)
+    where
+        S: AsyncWrite + Unpin,
+    {
+        let shared = &self.terminal.shared;
+        if shared.can_write() && shared.request_finish() {
+            let mut stream = self.transport.take_for_shutdown();
+            bounded_shutdown_until(&mut stream, deadline, shared).await;
+        }
+    }
 }
 
 impl<S> Drop for SplitDriver<S> {
@@ -2543,19 +2568,15 @@ async fn split_writer_driver<S, E>(
                 // be writing a frame. Prefer its boundary, but do not let an
                 // unresponsive peer outlive the connection's closing budget.
                 let deadline = closing_deadline.expect("a read error has a closing deadline");
-                let _guard = tokio::time::timeout_at(deadline, sink.lock()).await.ok();
+                let _guard = shared.close_until(deadline, sink.lock()).await;
                 break;
             } else if peer_close {
                 if local_close_sent {
                     let deadline =
                         closing_deadline.expect("a Close handshake has a closing deadline");
                     // Include acquiring the sink in the original closing budget.
-                    match tokio::time::timeout_at(deadline, sink.lock()).await {
-                        Ok(_guard) if shared.can_write() => {
-                            let mut stream = transport.take_for_shutdown();
-                            let _ = bounded_shutdown_until(&mut stream, deadline).await;
-                        }
-                        _ => break,
+                    if let Some(_guard) = shared.close_until(deadline, sink.lock()).await {
+                        driver.finish_handshake(deadline).await;
                     }
                     return;
                 }
@@ -2652,13 +2673,11 @@ async fn split_writer_driver<S, E>(
                 }
             }
             _ = tokio::time::sleep(close_delay), if closing_deadline.is_some() => {
-                if let Ok(_guard) = sink.try_lock() && shared.can_write() {
+                if let Ok(_guard) = sink.try_lock() {
                     let deadline = closing_deadline.expect("enabled close timer has a deadline");
                     // The closing budget has expired. Poll shutdown once so an
                     // immediately ready transport still gets an orderly close.
-                    let mut stream = transport.take_for_shutdown();
-                    let _ = bounded_shutdown_until(&mut stream, deadline).await;
-                    return;
+                    driver.finish_handshake(deadline).await;
                 }
                 break;
             }
@@ -2769,17 +2788,20 @@ where
     }
 }
 
-async fn bounded_shutdown_until<W>(writer: &mut W, deadline: tokio::time::Instant) -> Result<()>
-where
+async fn bounded_shutdown_until<W>(
+    writer: &mut W,
+    deadline: tokio::time::Instant,
+    shared: &SplitShared,
+) where
     W: AsyncWrite + Unpin,
 {
-    tokio::time::timeout_at(deadline, async {
-        writer.flush().await?;
-        writer.shutdown().await
-    })
-    .await
-    .map_err(|_| Error::ConnectionClosed)?
-    .map_err(Into::into)
+    // Cleanup errors cannot replace an accepted Close or a timeout.
+    let _ = shared
+        .close_until(deadline, async {
+            writer.flush().await?;
+            writer.shutdown().await
+        })
+        .await;
 }
 
 async fn timeout_close<S, E>(
@@ -2795,8 +2817,9 @@ where
     E: SplitEncoder,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.close_timeout.into());
-    // Decide whether a frame boundary is available *before* claiming the
-    // timeout. A failed writer may have started draining since select! ran.
+    // Try the sink before claiming the timeout. Reversing these steps could
+    // hide a concurrent write failure behind FINISHING, then acquire the
+    // released sink and append a Close to a partial frame.
     let guard = sink.try_lock();
     if !shared.transition_from_open(SPLIT_FINISHING) {
         return false;
@@ -2820,7 +2843,7 @@ where
                 Ok(Ok(()))
             )
         {
-            let _ = bounded_shutdown_until(&mut stream, deadline).await;
+            bounded_shutdown_until(&mut stream, deadline, shared).await;
         }
         guard.buf.clear();
     }
@@ -3908,7 +3931,7 @@ where
 #[cfg(feature = "permessage-deflate")]
 impl<S> Drop for CompressedSplitReader<S> {
     fn drop(&mut self) {
-        self.shared.cancel.cancel();
+        self.shared.cancel_connection();
     }
 }
 
