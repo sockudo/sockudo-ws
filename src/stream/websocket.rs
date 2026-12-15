@@ -2632,7 +2632,7 @@ async fn split_writer_driver<S, E>(
                 } else {
                     heartbeat.next_deadline()
                 };
-                match deadline {
+                let (code, reason, cause) = match deadline {
                     Some(Deadline::Ping(at)) if at <= now_ms => {
                         if let Some(payload) = heartbeat.ping_due(now_ms) {
                             ping_payload = Some(payload.clone());
@@ -2642,36 +2642,22 @@ async fn split_writer_driver<S, E>(
                                 &shared,
                             )));
                         }
+                        continue;
                     }
-                    Some(Deadline::Pong(at)) if at <= now_ms => {
-                        if timeout_close(
-                            &transport,
-                            &sink,
-                            &config,
-                            config.pong_timeout_close_code,
-                            &config.pong_timeout_close_reason,
-                            &shared,
-                            TerminalCause::HeartbeatTimeout,
-                        )
-                        .await {
-                            return;
-                        }
-                    }
-                    Some(Deadline::Idle(at)) if at <= now_ms => {
-                        if timeout_close(
-                            &transport,
-                            &sink,
-                            &config,
-                            CloseReason::GOING_AWAY,
-                            "Connection idle timeout",
-                            &shared,
-                            TerminalCause::IdleTimeout,
-                        )
-                        .await {
-                            return;
-                        }
-                    }
-                    _ => {}
+                    Some(Deadline::Pong(at)) if at <= now_ms => (
+                        config.pong_timeout_close_code,
+                        config.pong_timeout_close_reason.as_str(),
+                        TerminalCause::HeartbeatTimeout,
+                    ),
+                    Some(Deadline::Idle(at)) if at <= now_ms => (
+                        CloseReason::GOING_AWAY,
+                        "Connection idle timeout",
+                        TerminalCause::IdleTimeout,
+                    ),
+                    _ => continue,
+                };
+                if timeout_close(&transport, &sink, &config, code, reason, &shared, cause).await {
+                    return;
                 }
             }
             (frame, result) = async { pending_write.as_mut().as_pin_mut().unwrap().await }, if pending_write.is_some() => {
