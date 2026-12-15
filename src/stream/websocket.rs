@@ -2118,6 +2118,10 @@ where
     /// runtime running while using the halves. Dropping either half cancels
     /// the connection, including waits during the closing handshake.
     ///
+    /// Dropping the writer ends any drain and discards buffered messages.
+    /// An accepted peer Close and a detected parse error with its valid
+    /// prefix remain deliverable as described in [`SplitReader::next`].
+    ///
     /// If the runtime drops the task, the driver releases the transport and
     /// wakes both halves. A failed operation or a true `is_closed()` result
     /// can precede transport release.
@@ -3722,7 +3726,9 @@ where
     /// transport is synchronized only while polling individual I/O operations,
     /// matching Tokio's generic split behavior.
     /// The driver lifetime and cancellation rules are the same as for
-    /// [uncompressed streams](WebSocketStream::split).
+    /// [uncompressed streams](WebSocketStream::split). Dropping the writer
+    /// discards buffered messages except for an accepted peer Close or a
+    /// detected parse error and its valid prefix.
     ///
     /// Both halves maintain compression/decompression state independently:
     /// - Reader has the decoder for decompressing incoming messages

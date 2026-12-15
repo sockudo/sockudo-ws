@@ -221,7 +221,9 @@ async fn handle(stream: TcpStream) {
 - **Serialized writes** - application and control frames share an async sink mutex to preserve frame boundaries
 - **Control frame coordination** - Ping/Pong/Close requests use a bounded mpsc channel and a connection driver
 
-If a transport write or flush fails on an open Tokio split connection, all further writes stop, including automatic Ping and Pong frames. **Keep both halves alive and poll `reader.next()` until it returns `None`** to receive complete messages already buffered or immediately readable. Either half can report `is_closed() == true` while messages remain. Dropping either half cancels the connection.
+If a transport write or flush fails on an open Tokio split connection, all further writes stop, including automatic Ping and Pong frames. **Keep both halves alive and poll `reader.next()` until it returns `None`** to receive complete messages already buffered or immediately readable. Either half can report `is_closed() == true` while messages remain.
+
+Dropping either half cancels the connection. Dropping the writer also ends any drain and discards undelivered messages, including complete frames already buffered by the reader. The reader still delivers an already accepted peer Close or the valid prefix and error of a batch it has already identified as malformed.
 
 Draining ends at the first read that would wait, EOF, a read error, a peer Close, or `close_timeout` measured from the write failure. Zero disables draining. Once the reader has detected a parse error, it still delivers the valid prefix in order and reports the error once, even after transport release. An accepted Close ends delivery and discards any later frames or error. Explicit Close writes, encoding failures and cancelled partial sends do not start a drain.
 
