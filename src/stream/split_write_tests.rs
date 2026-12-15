@@ -9,7 +9,7 @@ use std::task::{Context, Poll, Wake, Waker};
 use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
-use super::write_split_bytes;
+use super::{TerminalCause, write_split_bytes};
 use crate::Error;
 
 #[derive(Default)]
@@ -140,4 +140,142 @@ async fn resumed_split_write_keeps_its_accepted_prefix() {
 
     assert_eq!(writer.bytes, b"abcdef");
     assert_eq!(writer.flush_polls, 1);
+}
+
+struct PartialWrite(Arc<AtomicUsize>);
+
+impl AsyncWrite for PartialWrite {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.0.fetch_add(1, Ordering::Relaxed) {
+            0 => Poll::Ready(Ok(1)),
+            1 => Poll::Ready(Err(io::ErrorKind::BrokenPipe.into())),
+            _ => Poll::Ready(Ok(buf.len())),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[rstest::rstest]
+#[case::timeout(false)]
+#[case::pong_after_eof(true)]
+#[tokio::test]
+async fn no_control_io_follows_a_failed_partial_send(#[case] eof: bool) {
+    use super::{
+        SplitControlFrame, SplitShared, SplitSink, SplitTransport, timeout_close,
+        write_split_control,
+    };
+    use crate::{Config, Message, Role, protocol::Protocol};
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (transport, writer) = SplitTransport::pair(PartialWrite(calls.clone()));
+    let shared = SplitShared::new(false, false);
+    let sink = Arc::new(tokio::sync::Mutex::new(SplitSink::new(
+        writer,
+        Protocol::new(Role::Server, 1024, 1024),
+        64,
+    )));
+    let mut guard = sink.lock().await;
+    let mut pong = std::pin::pin!(write_split_control(
+        sink.clone(),
+        SplitControlFrame::Pong("p".into()),
+        &shared,
+    ));
+    if eof {
+        assert!(futures_util::poll!(&mut pong).is_pending());
+    }
+    let result = guard
+        .write_application_frame(&shared, |encoder, buf| {
+            encoder.encode_message(&Message::text("partial"), buf)
+        })
+        .await;
+    assert!(result.is_err());
+    assert!(shared.is_draining());
+    if eof {
+        shared.terminate(TerminalCause::ConnectionClosed);
+    }
+    drop(guard);
+
+    if eof {
+        let _ = pong.await;
+    } else {
+        // The deadline was selected before the failed sender released the sink.
+        timeout_close(
+            &transport,
+            &sink,
+            &Config::default(),
+            1001,
+            "idle",
+            &shared,
+            TerminalCause::IdleTimeout,
+        )
+        .await;
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(eof || shared.is_draining());
+}
+
+// Exercise the point between taking the transport and publishing the timeout
+// without relying on preemption during a real destructor.
+struct FailingDuringDrop(Arc<super::SplitShared>);
+
+impl tokio::io::AsyncRead for FailingDuringDrop {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        unreachable!("the timeout owns the transport")
+    }
+}
+
+impl Drop for FailingDuringDrop {
+    fn drop(&mut self) {
+        self.0.write_failed();
+        assert!(!self.0.is_draining());
+        assert_eq!(self.0.terminal_cause(), None);
+    }
+}
+
+#[rstest::rstest]
+#[case::idle(TerminalCause::IdleTimeout)]
+#[case::heartbeat(TerminalCause::HeartbeatTimeout)]
+#[tokio::test]
+async fn timeout_owns_the_cause_while_a_busy_sink_fails(#[case] cause: TerminalCause) {
+    use super::{SplitShared, SplitSink, SplitTransport, timeout_close};
+    use crate::{Config, Role, protocol::Protocol};
+    let shared = SplitShared::new(false, false);
+    let io = tokio::io::join(FailingDuringDrop(shared.clone()), tokio::io::sink());
+    let (transport, writer) = SplitTransport::pair(io);
+    let sink = Arc::new(tokio::sync::Mutex::new(SplitSink::new(
+        writer,
+        Protocol::new(Role::Server, 1024, 1024),
+        64,
+    )));
+    let _busy = sink.lock().await;
+    assert!(
+        timeout_close(
+            &transport,
+            &sink,
+            &Config::default(),
+            1001,
+            "timeout",
+            &shared,
+            cause
+        )
+        .await
+    );
+    assert_eq!(shared.terminal_cause(), Some(cause));
 }

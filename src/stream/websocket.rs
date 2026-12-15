@@ -1487,9 +1487,11 @@ const SPLIT_LOCAL_CLOSING: u8 = 1;
 const SPLIT_PEER_CLOSING: u8 = 2;
 const SPLIT_READ_ERROR_PENDING: u8 = 3;
 const SPLIT_DRAINING: u8 = 4;
-const SPLIT_CLOSED: u8 = 5;
-const SPLIT_CLOSED_HEARTBEAT: u8 = 6;
-const SPLIT_CLOSED_IDLE: u8 = 7;
+// Only the driver publishes a terminal cause, after releasing the transport.
+const SPLIT_FINISHING: u8 = 5;
+const SPLIT_CLOSED: u8 = 6;
+const SPLIT_CLOSED_HEARTBEAT: u8 = 7;
+const SPLIT_CLOSED_IDLE: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1520,7 +1522,6 @@ enum ControlRequest {
     LocalCloseSent,
     /// Stop the writer after earlier automatic control responses are flushed.
     ReadError,
-    Eof,
 }
 
 struct SplitShared {
@@ -1566,57 +1567,30 @@ impl SplitShared {
         }
     }
 
-    fn begin_local_closing(&self) -> bool {
+    fn transition_from_open(&self, next: u8) -> bool {
         self.status
-            .compare_exchange(
-                SPLIT_OPEN,
-                SPLIT_LOCAL_CLOSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
+            .compare_exchange(SPLIT_OPEN, next, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
 
-    fn begin_peer_closing(&self) -> bool {
-        self.status
-            .compare_exchange(
-                SPLIT_OPEN,
-                SPLIT_PEER_CLOSING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-    }
-
-    fn begin_read_error(&self) -> bool {
-        self.status
-            .compare_exchange(
-                SPLIT_OPEN,
-                SPLIT_READ_ERROR_PENDING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
+    fn can_write(&self) -> bool {
+        matches!(
+            self.status.load(Ordering::Acquire),
+            SPLIT_OPEN | SPLIT_LOCAL_CLOSING | SPLIT_PEER_CLOSING | SPLIT_READ_ERROR_PENDING
+        ) && !self.cancel.is_cancelled()
     }
 
     fn is_local_closing(&self) -> bool {
         self.status.load(Ordering::Acquire) == SPLIT_LOCAL_CLOSING
     }
 
-    // A transport write error rules out further writes, but the transport
-    // may still hold complete inbound messages. Wake a blocked reader too.
-    fn begin_drain(&self) {
-        if self
-            .status
-            .compare_exchange(
-                SPLIT_OPEN,
-                SPLIT_DRAINING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_ok()
-        {
+    // Called under the sink lock. A failed transport must never be flushed
+    // again, even if the reader started closing during the write.
+    fn write_failed(&self) {
+        if self.transition_from_open(SPLIT_DRAINING) {
             self.terminal_tx.send_replace(());
+        } else {
+            self.request_finish();
         }
     }
 
@@ -1624,9 +1598,21 @@ impl SplitShared {
         self.status.load(Ordering::Acquire) == SPLIT_DRAINING
     }
 
+    fn request_finish(&self) -> bool {
+        let requested = self
+            .status
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |status| {
+                (status < SPLIT_FINISHING).then_some(SPLIT_FINISHING)
+            })
+            .is_ok();
+        if requested {
+            self.terminal_tx.send_replace(());
+        }
+        requested
+    }
+
     fn terminate(&self, cause: TerminalCause) {
-        // Publish closure and its cause together. The first terminal cause
-        // wins, even if another task terminates before watch notification.
+        // Publish the first cause before notifying waiters.
         if self
             .status
             .try_update(Ordering::AcqRel, Ordering::Acquire, |status| {
@@ -1638,13 +1624,24 @@ impl SplitShared {
         }
     }
 
+    async fn wait_for_terminal(&self) -> TerminalCause {
+        if let Some(cause) = self.terminal_cause() {
+            return cause;
+        }
+        let mut rx = self.terminal_tx.subscribe();
+        let _ = rx.wait_for(|_| self.terminal_cause().is_some()).await;
+        self.terminal_cause()
+            .expect("the driver published the terminal cause")
+    }
+
     fn terminal_cause(&self) -> Option<TerminalCause> {
         match self.status.load(Ordering::Acquire) {
             SPLIT_OPEN
             | SPLIT_LOCAL_CLOSING
             | SPLIT_PEER_CLOSING
             | SPLIT_READ_ERROR_PENDING
-            | SPLIT_DRAINING => None,
+            | SPLIT_DRAINING
+            | SPLIT_FINISHING => None,
             SPLIT_CLOSED => Some(TerminalCause::ConnectionClosed),
             SPLIT_CLOSED_HEARTBEAT => Some(TerminalCause::HeartbeatTimeout),
             SPLIT_CLOSED_IDLE => Some(TerminalCause::IdleTimeout),
@@ -1710,15 +1707,17 @@ where
         encode: impl FnOnce(&mut E, &mut BytesMut) -> Result<()>,
     ) -> Result<()> {
         // A control writer may have waited for a cancelled application send.
-        if shared.cancel.is_cancelled() || shared.is_draining() {
+        if !shared.can_write() {
             return Err(Error::ConnectionClosed);
         }
-        self.encode_frame(encode)?;
+        if let Err(error) = self.encode_frame(encode) {
+            shared.request_finish();
+            return Err(error);
+        }
         let result = write_split_bytes(&mut self.writer, &self.buf, &shared.cancel).await;
-        // Publish the write barrier before releasing the sink. Encoding
-        // errors and cancelled writes still abort through SplitSendGuard.
+        // Publish the write barrier before releasing the sink.
         if result.is_err() && !shared.cancel.is_cancelled() {
-            shared.begin_drain();
+            shared.write_failed();
         }
         self.buf.clear();
         result
@@ -1734,7 +1733,7 @@ where
             completed: false,
         };
         let result = self.write_frame(shared, encode).await;
-        cancellation.completed = result.is_ok() || shared.is_draining();
+        cancellation.completed = true;
         result
     }
 }
@@ -1749,7 +1748,7 @@ struct SplitSendGuard<'a> {
 impl Drop for SplitSendGuard<'_> {
     fn drop(&mut self) {
         if !self.completed {
-            self.shared.terminate(TerminalCause::ConnectionClosed);
+            self.shared.request_finish();
             self.shared.cancel.cancel();
         }
     }
@@ -1770,24 +1769,22 @@ where
 {
     async fn send(&self, msg: Message) -> Result<()> {
         if !self.shared.is_open() {
-            return Err(self.current_error());
+            return Err(self.current_error().await);
         }
         let is_close = msg.is_close();
         if is_close {
-            let permit = self
-                .control_tx
-                .reserve()
-                .await
-                .map_err(|_| self.current_error())?;
-            if !self.shared.begin_local_closing() {
-                return Err(self.current_error());
+            let Ok(permit) = self.control_tx.reserve().await else {
+                return Err(self.current_error().await);
+            };
+            if !self.shared.transition_from_open(SPLIT_LOCAL_CLOSING) {
+                return Err(self.current_error().await);
             }
             let started = tokio::time::Instant::now();
             if self.close_timeout.is_zero() {
                 let Ok(mut sink) = self.sink.try_lock() else {
-                    self.shared.terminate(TerminalCause::ConnectionClosed);
+                    self.shared.request_finish();
                     self.shared.cancel.cancel();
-                    return Err(self.current_error());
+                    return Err(Error::ConnectionClosed);
                 };
                 // Keep zero-timeout behavior independent of which runtime task
                 // wins the next poll: try this already-available sink exactly
@@ -1808,10 +1805,9 @@ where
                         permit.send(ControlRequest::LocalCloseSent);
                         Ok(())
                     }
-                    std::task::Poll::Ready(Err(error)) => Err(self.preferred_write_error(error)),
-                    // Dropping the pending write above runs SplitSendGuard and
-                    // terminates the connection before the sink is released.
-                    std::task::Poll::Pending => Err(self.current_error()),
+                    std::task::Poll::Ready(Err(error)) => Err(error),
+                    // SplitSendGuard stops further writes before unlocking.
+                    std::task::Poll::Pending => Err(Error::ConnectionClosed),
                 };
             }
             // Publish before waiting for the sink: a blocked control write must
@@ -1822,7 +1818,8 @@ where
         // Re-check under the lock: the control driver may have closed meanwhile.
         let status = self.shared.status.load(Ordering::Acquire);
         if status != SPLIT_OPEN && !(is_close && status == SPLIT_LOCAL_CLOSING) {
-            return Err(self.current_error());
+            drop(sink);
+            return Err(self.current_error().await);
         }
         let result = sink
             .write_application_frame(&self.shared, |encoder, buf| {
@@ -1831,7 +1828,7 @@ where
             .await;
         drop(sink);
         if let Err(error) = result {
-            return Err(self.preferred_write_error(error));
+            return Err(self.preferred_write_error(error).await);
         }
         if is_close {
             let _ = self.control_tx.send(ControlRequest::LocalCloseSent).await;
@@ -1857,11 +1854,12 @@ where
             let (frames, tail) = rest.split_at(run);
             rest = tail;
             if !self.shared.is_open() {
-                return Err(self.current_error());
+                return Err(self.current_error().await);
             }
             let mut sink = self.sink.lock().await;
-            if self.shared.status.load(Ordering::Acquire) != SPLIT_OPEN {
-                return Err(self.current_error());
+            if !self.shared.is_open() {
+                drop(sink);
+                return Err(self.current_error().await);
             }
             let result = sink
                 .write_application_frame(&self.shared, |encoder, buf| {
@@ -1873,7 +1871,7 @@ where
                 .await;
             drop(sink);
             if let Err(error) = result {
-                return Err(self.preferred_write_error(error));
+                return Err(self.preferred_write_error(error).await);
             }
         }
         Ok(())
@@ -1881,37 +1879,47 @@ where
 
     async fn flush(&self) -> Result<()> {
         if !self.shared.is_open() {
-            return Err(self.current_error());
+            return Err(self.current_error().await);
         }
         let mut sink = self.sink.lock().await;
         if !self.shared.is_open() {
-            return Err(self.current_error());
+            drop(sink);
+            return Err(self.current_error().await);
         }
         let result = tokio::select! {
+            biased;
+            () = self.shared.cancel.cancelled() => Err(Error::ConnectionClosed),
             result = sink.writer.flush() => result.map_err(Into::into),
-            _ = self.shared.cancel.cancelled() => Err(Error::ConnectionClosed),
         };
         if result.is_err() && !self.shared.cancel.is_cancelled() {
-            self.shared.begin_drain();
+            self.shared.write_failed();
         }
-        result.map_err(|err| self.preferred_write_error(err))
+        drop(sink);
+        match result {
+            Ok(()) => Ok(()),
+            Err(error) => Err(self.preferred_write_error(error).await),
+        }
     }
 
     fn is_closed(&self) -> bool {
         !self.shared.is_open()
     }
 
-    fn current_error(&self) -> Error {
-        self.shared
-            .terminal_cause()
-            .map_or(Error::ConnectionClosed, TerminalCause::error)
+    async fn current_error(&self) -> Error {
+        self.preferred_write_error(Error::ConnectionClosed).await
     }
 
-    fn preferred_write_error(&self, error: Error) -> Error {
-        match self.shared.terminal_cause() {
-            Some(TerminalCause::HeartbeatTimeout) => Error::HeartbeatTimeout,
-            Some(TerminalCause::IdleTimeout) => Error::IdleTimeout,
-            _ => error,
+    async fn preferred_write_error(&self, error: Error) -> Error {
+        // A timeout may already own the transport without having published
+        // its cause. Never wait for the driver while holding the sink.
+        let cause = if self.shared.status.load(Ordering::Acquire) == SPLIT_FINISHING {
+            Some(self.shared.wait_for_terminal().await)
+        } else {
+            self.shared.terminal_cause()
+        };
+        match cause {
+            Some(TerminalCause::ConnectionClosed) | None => error,
+            Some(cause) => cause.error(),
         }
     }
 }
@@ -1992,7 +2000,7 @@ where
         // Splitting must not reopen application writes after a known parse error.
         // A preceding accepted Close still needs its automatic response.
         if self.pending_parse_error.is_some() {
-            shared.begin_read_error();
+            shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
         }
         let terminal_rx = shared.terminal_tx.subscribe();
         // Receive progress, including partial UTF-8 validation, belongs to the reader.
@@ -2061,9 +2069,10 @@ where
                 return None;
             }
             if self.pending_parse_error.is_none()
-                && let Some(result) = self.take_terminal()
+                && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING
             {
-                return result;
+                self.shared.wait_for_terminal().await;
+                return self.take_terminal().expect("terminal cause published");
             }
 
             let message = if let Some(msg) = self
@@ -2089,7 +2098,7 @@ where
                     }
                     Err(error) => {
                         self.pending_parse_error = Some(error);
-                        self.shared.begin_read_error();
+                        self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
                         None
                     }
                 }
@@ -2110,7 +2119,7 @@ where
                     Message::Close(reason) => match self.pending_request.take() {
                         Some(request) => request,
                         None => {
-                            self.shared.begin_peer_closing();
+                            self.shared.transition_from_open(SPLIT_PEER_CLOSING);
                             self.pending_message = None;
                             self.pending_ping_batch.clear();
                             self.pending_parse_error = None;
@@ -2133,7 +2142,7 @@ where
                 let Ok(permit) = self.control_tx.reserve().await else {
                     self.pending_message = None;
                     self.pending_request = None;
-                    self.shared.terminate(TerminalCause::ConnectionClosed);
+                    self.shared.request_finish();
                     continue;
                 };
                 permit.send(self.pending_request.take().expect("hand-off request"));
@@ -2158,29 +2167,28 @@ where
                     // A terminal cause published while the read was pending wins
                     // over new bytes or an I/O error. Immediately ready reads do
                     // not need to register a terminal waiter.
-                    if let Some(result) = self.take_terminal() {
-                        return result;
+                    if self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING {
+                        continue;
                     }
                     match result {
                         Ok(0) => {
-                            let _ = self.control_tx.send(ControlRequest::Eof).await;
-                            self.shared.terminate(TerminalCause::ConnectionClosed);
+                            self.shared.request_finish();
                         }
                         Ok(read) => {
                             self.read_window.record_read(self.read_buf.len(), read);
                             self.has_unprocessed_read_data = true;
                         },
                         Err(error) => {
-                            self.shared.terminate(TerminalCause::ConnectionClosed);
-                            return Some(Err(error.into()));
+                            if self.shared.request_finish() {
+                                return Some(Err(error.into()));
+                            }
                         }
                     }
                 }
                 changed = self.terminal_rx.changed() => {
                     // The read would wait and the write side has failed.
                     if changed.is_err() || self.shared.is_draining() {
-                        self.shared.terminate(TerminalCause::ConnectionClosed);
-                        self.shared.cancel.cancel();
+                        self.shared.request_finish();
                     }
                 }
             }
@@ -2361,22 +2369,25 @@ async fn split_writer_driver<S, E>(
 
     let mut terminal_rx = shared.terminal_tx.subscribe();
     loop {
-        if shared.is_draining() || shared.terminal_cause().is_some() {
+        let status = shared.status.load(Ordering::Acquire);
+        if status >= SPLIT_FINISHING {
+            break;
+        }
+        if status == SPLIT_DRAINING {
             pending_write.set(None);
             // Keep accepting control hand-offs without writing. Bound
             // the lifetime even if the application stops polling.
             tokio::select! {
                 biased;
                 _ = shared.cancel.cancelled() => {}
-                _ = terminal_rx.wait_for(|_| shared.terminal_cause().is_some()) => {}
+                _ = terminal_rx.wait_for(|_| !shared.is_draining()) => {}
                 _ = tokio::time::sleep(Duration::from_secs(config.close_timeout.into())) => {}
                 _ = async {
                     while let Some(ControlRequest::Ping(..) | ControlRequest::Pong(..)) =
                         control_rx.recv().await {}
                 } => {}
             }
-            transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-            shared.cancel.cancel();
+            shared.request_finish();
             break;
         }
         // Pick up data-frame activity published by the reader without a channel.
@@ -2393,8 +2404,6 @@ async fn split_writer_driver<S, E>(
                 // unresponsive peer outlive the connection's closing budget.
                 let deadline = closing_deadline.expect("a read error has a closing deadline");
                 let _guard = tokio::time::timeout_at(deadline, sink.lock()).await.ok();
-                transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-                shared.cancel.cancel();
                 break;
             } else if peer_close {
                 if local_close_sent {
@@ -2402,18 +2411,17 @@ async fn split_writer_driver<S, E>(
                         closing_deadline.expect("a Close handshake has a closing deadline");
                     // Include acquiring the sink in the original closing budget.
                     match tokio::time::timeout_at(deadline, sink.lock()).await {
-                        Ok(_guard) => {
+                        Ok(_guard) if shared.can_write() => {
                             let mut stream = transport.begin_close();
                             let _ = bounded_shutdown_until(&mut stream, deadline).await;
                             transport.finish_close(stream, || {
                                 shared.terminate(TerminalCause::ConnectionClosed)
                             });
                         }
-                        Err(_) => transport
-                            .close_with(|| shared.terminate(TerminalCause::ConnectionClosed)),
+                        _ => break,
                     }
                     shared.cancel.cancel();
-                    break;
+                    return;
                 }
                 if !shared.is_local_closing() {
                     pending_write.set(Some(write_split_control(
@@ -2444,18 +2452,11 @@ async fn split_writer_driver<S, E>(
 
         tokio::select! {
             biased;
-            _ = shared.cancel.cancelled() => {
-                transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-                break;
-            }
+            () = shared.cancel.cancelled() => break,
             // An application write can fail while the driver is idle.
-            _ = terminal_rx.changed() => continue,
+            _ = terminal_rx.changed() => {},
             request = control_rx.recv() => {
-                let Some(request) = request else {
-                    transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-                    shared.cancel.cancel();
-                    break;
-                };
+                let Some(request) = request else { break };
                 match request {
                     ControlRequest::Ping(payload, received_at) => {
                         heartbeat.on_inbound(
@@ -2512,16 +2513,10 @@ async fn split_writer_driver<S, E>(
                                 + Duration::from_secs(config.close_timeout.into())
                         });
                     }
-                    ControlRequest::Eof => {
-                        heartbeat.stop();
-                        transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-                        shared.cancel.cancel();
-                        break;
-                    }
                 }
             }
             _ = tokio::time::sleep(close_delay), if closing_deadline.is_some() => {
-                if let Ok(_guard) = sink.try_lock() {
+                if let Ok(_guard) = sink.try_lock() && shared.can_write() {
                     let deadline = closing_deadline.expect("enabled close timer has a deadline");
                     // The closing budget has expired. Poll shutdown once so an
                     // immediately ready transport still gets an orderly close.
@@ -2530,14 +2525,9 @@ async fn split_writer_driver<S, E>(
                     transport.finish_close(stream, || {
                         shared.terminate(TerminalCause::ConnectionClosed)
                     });
-                } else {
-                    // A writer may own a partial frame. Do not wait for its lock
-                    // or append a Close frame to that unfinished payload.
-                    transport.close_with(|| {
-                        shared.terminate(TerminalCause::ConnectionClosed)
-                    });
+                    shared.cancel.cancel();
+                    return;
                 }
-                shared.cancel.cancel();
                 break;
             }
             _ = std::future::poll_fn(|cx| match heartbeat_deadline {
@@ -2569,7 +2559,7 @@ async fn split_writer_driver<S, E>(
                         }
                     }
                     Some(Deadline::Pong(at)) if at <= now_ms => {
-                        timeout_close(
+                        if timeout_close(
                             &transport,
                             &sink,
                             &config,
@@ -2578,11 +2568,12 @@ async fn split_writer_driver<S, E>(
                             &shared,
                             TerminalCause::HeartbeatTimeout,
                         )
-                        .await;
-                        break;
+                        .await {
+                            return;
+                        }
                     }
                     Some(Deadline::Idle(at)) if at <= now_ms => {
-                        timeout_close(
+                        if timeout_close(
                             &transport,
                             &sink,
                             &config,
@@ -2591,8 +2582,9 @@ async fn split_writer_driver<S, E>(
                             &shared,
                             TerminalCause::IdleTimeout,
                         )
-                        .await;
-                        break;
+                        .await {
+                            return;
+                        }
                     }
                     _ => {}
                 }
@@ -2603,8 +2595,6 @@ async fn split_writer_driver<S, E>(
                     if shared.is_draining() {
                         continue;
                     }
-                    transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-                    shared.cancel.cancel();
                     break;
                 }
                 match frame {
@@ -2621,6 +2611,8 @@ async fn split_writer_driver<S, E>(
             }
         }
     }
+    transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
+    shared.cancel.cancel();
 }
 
 async fn write_split_bytes<W>(
@@ -2675,12 +2667,19 @@ async fn timeout_close<S, E>(
     reason: &str,
     shared: &SplitShared,
     cause: TerminalCause,
-) where
+) -> bool
+where
     S: AsyncWrite + Unpin,
     E: SplitEncoder,
 {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(config.close_timeout.into());
-    if let Ok(mut guard) = sink.try_lock() {
+    // Decide whether a frame boundary is available *before* claiming the
+    // timeout. A failed writer may have started draining since select! ran.
+    let guard = sink.try_lock();
+    if !shared.transition_from_open(SPLIT_FINISHING) {
+        return false;
+    }
+    if let Ok(mut guard) = guard {
         // Stop reads before the Close write and shutdown. Otherwise a concurrent
         // EOF could replace the already-expired timeout with ConnectionClosed.
         let mut stream = transport.begin_close();
@@ -2688,15 +2687,18 @@ async fn timeout_close<S, E>(
         if guard
             .encode_frame(|encoder, buf| encoder.encode_message(&close, buf))
             .is_ok()
-        {
-            let _ = tokio::time::timeout_at(
-                deadline,
-                write_split_bytes(&mut stream, &guard.buf, &shared.cancel),
+            && matches!(
+                tokio::time::timeout_at(
+                    deadline,
+                    write_split_bytes(&mut stream, &guard.buf, &shared.cancel),
+                )
+                .await,
+                Ok(Ok(()))
             )
-            .await;
+        {
+            let _ = bounded_shutdown_until(&mut stream, deadline).await;
         }
         guard.buf.clear();
-        let _ = bounded_shutdown_until(&mut stream, deadline).await;
         // Keep both the frame lock and transport lock until the stream is gone
         // and the typed cause is visible to queued senders and readers.
         transport.finish_close(stream, || shared.terminate(cause));
@@ -2706,6 +2708,7 @@ async fn timeout_close<S, E>(
     }
     // Wake a blocked sender only after the typed cause has been published.
     shared.cancel.cancel();
+    true
 }
 
 // ============================================================================
@@ -3617,7 +3620,7 @@ where
         // Splitting must not reopen application writes after a known parse error.
         // A preceding accepted Close still needs its automatic response.
         if self.pending_parse_error.is_some() {
-            shared.begin_read_error();
+            shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
         }
         let terminal_rx = shared.terminal_tx.subscribe();
 
@@ -3682,9 +3685,10 @@ where
                 return None;
             }
             if self.pending_parse_error.is_none()
-                && let Some(result) = self.take_terminal()
+                && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING
             {
-                return result;
+                self.shared.wait_for_terminal().await;
+                return self.take_terminal().expect("terminal cause published");
             }
 
             if let Some(msg) = self.pending_messages.pop() {
@@ -3700,7 +3704,7 @@ where
                     Message::Close(reason) => match self.pending_request.take() {
                         Some(request) => request,
                         None => {
-                            self.shared.begin_peer_closing();
+                            self.shared.transition_from_open(SPLIT_PEER_CLOSING);
                             self.pending_messages.clear();
                             self.pending_parse_error = None;
                             self.read_buf.clear();
@@ -3722,7 +3726,7 @@ where
                 let Ok(permit) = self.control_tx.reserve().await else {
                     self.pending_messages.pop();
                     self.pending_request = None;
-                    self.shared.terminate(TerminalCause::ConnectionClosed);
+                    self.shared.request_finish();
                     continue;
                 };
                 permit.send(self.pending_request.take().expect("hand-off request"));
@@ -3760,7 +3764,7 @@ where
                     Err(error) => {
                         self.pending_messages.reverse();
                         self.pending_parse_error = Some(error);
-                        self.shared.begin_read_error();
+                        self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
                         continue;
                     }
                 }
@@ -3774,13 +3778,12 @@ where
                 result = self.reader.read_buf(&mut self.read_buf) => {
                     // A terminal cause published during this poll takes
                     // precedence over data, EOF and transport errors.
-                    if let Some(result) = self.take_terminal() {
-                        return result;
+                    if self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING {
+                        continue;
                     }
                     match result {
                         Ok(0) => {
-                            let _ = self.control_tx.send(ControlRequest::Eof).await;
-                            self.shared.terminate(TerminalCause::ConnectionClosed);
+                            self.shared.request_finish();
                         }
                         Ok(read) => {
                             self.read_window.record_read(self.read_buf.len(), read);
@@ -3797,21 +3800,21 @@ where
                                 Err(error) => {
                                     self.pending_messages.reverse();
                                     self.pending_parse_error = Some(error);
-                                    self.shared.begin_read_error();
+                                    self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
                                 }
                             }
                         },
                         Err(error) => {
-                            self.shared.terminate(TerminalCause::ConnectionClosed);
-                            return Some(Err(error.into()));
+                            if self.shared.request_finish() {
+                                return Some(Err(error.into()));
+                            }
                         }
                     }
                 }
                 changed = self.terminal_rx.changed() => {
                     // The read would wait and the write side has failed.
                     if changed.is_err() || self.shared.is_draining() {
-                        self.shared.terminate(TerminalCause::ConnectionClosed);
-                        self.shared.cancel.cancel();
+                        self.shared.request_finish();
                     }
                 }
             }

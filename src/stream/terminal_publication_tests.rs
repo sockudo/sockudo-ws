@@ -1,4 +1,5 @@
 use super::*;
+use futures_util::FutureExt;
 
 #[derive(Clone, Copy)]
 enum ReadCompletion {
@@ -168,10 +169,18 @@ async fn split_reports_terminal_cause_before_notification(#[case] cause: Termina
 
     let observed = inspect_before_terminal_notification(shared, cause, move || {
         matches!(reader.take_terminal(), Some(Some(Err(error))) if error.to_string() == expected)
-            && writer.core.current_error().to_string() == expected
+            && writer
+                .core
+                .current_error()
+                .now_or_never()
+                .unwrap()
+                .to_string()
+                == expected
             && writer
                 .core
                 .preferred_write_error(Error::ConnectionClosed)
+                .now_or_never()
+                .unwrap()
                 .to_string()
                 == expected
     });
@@ -194,10 +203,18 @@ async fn compressed_split_reports_terminal_cause_before_notification(#[case] cau
 
     let observed = inspect_before_terminal_notification(shared, cause, move || {
         matches!(reader.take_terminal(), Some(Some(Err(error))) if error.to_string() == expected)
-            && writer.core.current_error().to_string() == expected
+            && writer
+                .core
+                .current_error()
+                .now_or_never()
+                .unwrap()
+                .to_string()
+                == expected
             && writer
                 .core
                 .preferred_write_error(Error::ConnectionClosed)
+                .now_or_never()
+                .unwrap()
                 .to_string()
                 == expected
     });
