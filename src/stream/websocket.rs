@@ -2116,9 +2116,12 @@ where
     /// runtime running while using the halves. Dropping either half cancels
     /// the connection, including waits during the closing handshake.
     ///
-    /// Dropping the writer ends any drain and discards buffered messages.
-    /// An accepted peer Close and a detected parse error with its valid
-    /// prefix remain deliverable as described in [`SplitReader::next`].
+    /// Dropping the writer ends any drain and discards buffered messages,
+    /// including a peer Close the reader has buffered but has yet to accept.
+    /// To observe the peer's Close, keep the writer alive and call
+    /// [`SplitReader::next`] until it returns a Close, an error or `None`.
+    /// An already accepted Close and a detected parse error with its valid
+    /// prefix remain deliverable.
     ///
     /// If the runtime drops the task, the driver releases the transport and
     /// wakes both halves. A failed operation or a true `is_closed()` result
@@ -3724,9 +3727,14 @@ where
     /// transport is synchronized only while polling individual I/O operations,
     /// matching Tokio's generic split behavior.
     /// The driver lifetime and cancellation rules are the same as for
-    /// [uncompressed streams](WebSocketStream::split). Dropping the writer
-    /// discards buffered messages except for an accepted peer Close or a
-    /// detected parse error and its valid prefix.
+    /// [uncompressed streams](WebSocketStream::split).
+    ///
+    /// Dropping the writer can discard even a fully buffered Close. To
+    /// observe the peer's Close, keep the writer alive and call
+    /// [`CompressedSplitReader::next`] until it returns a Close, an error
+    /// or `None`. An already accepted Close remains deliverable. Batch
+    /// decoding can detect a parse error before returning the first message.
+    /// In that case the reader preserves the valid prefix and the error.
     ///
     /// Both halves maintain compression/decompression state independently:
     /// - Reader has the decoder for decompressing incoming messages
