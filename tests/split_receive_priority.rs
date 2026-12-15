@@ -252,23 +252,31 @@ macro_rules! split_control_cases {
                 }
             }
 
+            #[rstest::rstest]
+            #[case::waiting(false)]
+            #[case::cancelled(true)]
             #[tokio::test]
-            async fn failed_send_releases_a_waiting_control_handoff() {
+            async fn failed_send_releases_a_waiting_control_handoff(#[case] cancel: bool) {
                 let (input, mut peer) = tokio::io::duplex(512);
                 let (output, other) = tokio::io::duplex(64);
                 drop(other);
                 let (mut reader, mut writer) =
                     ($client)(tokio::io::join(input, output), Config::default()).split();
-                peer.write_all(&b"\x8a\x00".repeat(64)).await.unwrap();
-                // Fill the queue without letting the driver consume it. Keep
-                // the blocked reservation alive through the write failure.
+                for i in 0..64 {
+                    peer.write_all(&[0x8a, 1, i]).await.unwrap();
+                }
+                // Fill the queue without letting the driver consume it.
                 tokio::task::unconstrained(async {
-                    for _ in 0..64 {
-                        let mut next = std::pin::pin!(reader.next());
+                    for i in 0..64 {
+                        let mut next = Box::pin(reader.next());
                         if futures_util::poll!(&mut next).is_pending() {
                             assert!(writer.send_text("fail").await.is_err());
+                            if cancel {
+                                drop(next);
+                                next = Box::pin(reader.next());
+                            }
                             let msg = timeout(Duration::from_secs(1), next).await.unwrap();
-                            assert!(msg.unwrap().unwrap().is_pong());
+                            assert_eq!(msg.unwrap().unwrap().as_bytes(), &[i]);
                             return;
                         }
                     }
@@ -308,6 +316,21 @@ split_control_cases!(plain, WebSocketStream::client);
 split_control_cases!(compressed, |io, config| {
     sockudo_ws::CompressedWebSocketStream::client(io, config, Default::default())
 });
+
+#[cfg(feature = "permessage-deflate")]
+#[tokio::test]
+async fn accepted_close_truncates_a_malformed_batch_after_write_failure() {
+    let (io, mut peer) = tokio::io::duplex(64);
+    let (mut reader, mut writer) =
+        sockudo_ws::CompressedWebSocketStream::client(io, Config::default(), Default::default())
+            .split();
+    peer.write_all(b"\x82\x01a\x88\x00\x83\x00").await.unwrap();
+    drop(peer);
+    assert!(writer.send_text("fail").await.is_err());
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"a");
+    assert!(reader.next().await.unwrap().unwrap().is_close());
+    assert!(reader.next().await.is_none());
+}
 
 #[cfg(feature = "permessage-deflate")]
 #[tokio::test]
