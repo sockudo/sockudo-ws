@@ -1486,9 +1486,10 @@ const SPLIT_OPEN: u8 = 0;
 const SPLIT_LOCAL_CLOSING: u8 = 1;
 const SPLIT_PEER_CLOSING: u8 = 2;
 const SPLIT_READ_ERROR_PENDING: u8 = 3;
-const SPLIT_CLOSED: u8 = 4;
-const SPLIT_CLOSED_HEARTBEAT: u8 = 5;
-const SPLIT_CLOSED_IDLE: u8 = 6;
+const SPLIT_DRAINING: u8 = 4;
+const SPLIT_CLOSED: u8 = 5;
+const SPLIT_CLOSED_HEARTBEAT: u8 = 6;
+const SPLIT_CLOSED_IDLE: u8 = 7;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -1602,6 +1603,27 @@ impl SplitShared {
         self.status.load(Ordering::Acquire) == SPLIT_LOCAL_CLOSING
     }
 
+    // A failed automatic Pong rules out further writes, but the transport
+    // may still hold complete inbound messages. Wake a blocked reader too.
+    fn begin_drain(&self) {
+        if self
+            .status
+            .compare_exchange(
+                SPLIT_OPEN,
+                SPLIT_DRAINING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.terminal_tx.send_replace(());
+        }
+    }
+
+    fn is_draining(&self) -> bool {
+        self.status.load(Ordering::Acquire) == SPLIT_DRAINING
+    }
+
     fn terminate(&self, cause: TerminalCause) {
         // Publish closure and its cause together. The first terminal cause
         // wins, even if another task terminates before watch notification.
@@ -1618,9 +1640,11 @@ impl SplitShared {
 
     fn terminal_cause(&self) -> Option<TerminalCause> {
         match self.status.load(Ordering::Acquire) {
-            SPLIT_OPEN | SPLIT_LOCAL_CLOSING | SPLIT_PEER_CLOSING | SPLIT_READ_ERROR_PENDING => {
-                None
-            }
+            SPLIT_OPEN
+            | SPLIT_LOCAL_CLOSING
+            | SPLIT_PEER_CLOSING
+            | SPLIT_READ_ERROR_PENDING
+            | SPLIT_DRAINING => None,
             SPLIT_CLOSED => Some(TerminalCause::ConnectionClosed),
             SPLIT_CLOSED_HEARTBEAT => Some(TerminalCause::HeartbeatTimeout),
             SPLIT_CLOSED_IDLE => Some(TerminalCause::IdleTimeout),
@@ -1857,6 +1881,9 @@ where
             return Err(self.current_error());
         }
         let mut sink = self.sink.lock().await;
+        if !self.shared.is_open() {
+            return Err(self.current_error());
+        }
         let result = tokio::select! {
             result = sink.writer.flush() => result.map_err(Into::into),
             _ = self.shared.cancel.cancelled() => Err(Error::ConnectionClosed),
@@ -2151,8 +2178,11 @@ where
                     }
                 }
                 changed = self.terminal_rx.changed() => {
-                    if changed.is_err() {
+                    // The biased read above was pending. Do not wait for new
+                    // traffic once a failed Pong has closed the write side.
+                    if changed.is_err() || self.shared.is_draining() {
                         self.shared.terminate(TerminalCause::ConnectionClosed);
+                        self.shared.cancel.cancel();
                     }
                 }
             }
@@ -2270,7 +2300,7 @@ enum SplitControlFrame {
 async fn write_split_control<W, E>(
     sink: SharedSink<W, E>,
     frame: SplitControlFrame,
-    cancel: CancellationToken,
+    shared: &SplitShared,
 ) -> (SplitControlFrame, Result<()>)
 where
     W: AsyncWrite + Unpin,
@@ -2278,10 +2308,10 @@ where
 {
     let result = tokio::select! {
         biased;
-        _ = cancel.cancelled() => Err(Error::ConnectionClosed),
+        _ = shared.cancel.cancelled() => Err(Error::ConnectionClosed),
         result = async {
             let mut guard = sink.lock().await;
-            guard.write_frame(&cancel, |encoder, buf| {
+            let result = guard.write_frame(&shared.cancel, |encoder, buf| {
                 match &frame {
                     SplitControlFrame::Ping(payload) => {
                         encoder.encode_message(&Message::Ping(payload.clone()), buf)
@@ -2297,7 +2327,12 @@ where
                     }
                 }
             })
-            .await
+            .await;
+            // Publish the write barrier before releasing the sink.
+            if result.is_err() && matches!(frame, SplitControlFrame::Pong(_)) {
+                shared.begin_drain();
+            }
+            result
         } => result,
     };
     (frame, result)
@@ -2372,14 +2407,14 @@ async fn split_writer_driver<S, E>(
                     pending_write.set(Some(write_split_control(
                         sink.clone(),
                         SplitControlFrame::Close(peer_close_reason.take()),
-                        shared.cancel.clone(),
+                        &shared,
                     )));
                 }
             } else if let Some(payload) = pending_pong.take() {
                 pending_write.set(Some(write_split_control(
                     sink.clone(),
                     SplitControlFrame::Pong(payload),
-                    shared.cancel.clone(),
+                    &shared,
                 )));
             }
         }
@@ -2515,7 +2550,7 @@ async fn split_writer_driver<S, E>(
                             pending_write.set(Some(write_split_control(
                                 sink.clone(),
                                 SplitControlFrame::Ping(payload),
-                                shared.cancel.clone(),
+                                &shared,
                             )));
                         }
                     }
@@ -2551,6 +2586,19 @@ async fn split_writer_driver<S, E>(
             (frame, result) = async { pending_write.as_mut().as_pin_mut().unwrap().await }, if pending_write.is_some() => {
                 pending_write.set(None);
                 if result.is_err() {
+                    if shared.is_draining() {
+                        // Keep accepting control hand-offs without writing. Bound
+                        // the lifetime even if the application stops polling.
+                        tokio::select! {
+                            biased;
+                            _ = shared.cancel.cancelled() => {}
+                            _ = tokio::time::sleep(Duration::from_secs(config.close_timeout.into())) => {}
+                            _ = async {
+                                while let Some(ControlRequest::Ping(..) | ControlRequest::Pong(..)) =
+                                    control_rx.recv().await {}
+                            } => {}
+                        }
+                    }
                     transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
                     shared.cancel.cancel();
                     break;
@@ -3719,11 +3767,6 @@ where
             let mut accepted_fragment = false;
             tokio::select! {
                 biased;
-                changed = self.terminal_rx.changed() => {
-                    if changed.is_err() {
-                        self.shared.terminate(TerminalCause::ConnectionClosed);
-                    }
-                }
                 result = self.reader.read_buf(&mut self.read_buf) => {
                     // A terminal cause published during this poll takes
                     // precedence over data, EOF and transport errors.
@@ -3758,6 +3801,14 @@ where
                             self.shared.terminate(TerminalCause::ConnectionClosed);
                             return Some(Err(error.into()));
                         }
+                    }
+                }
+                changed = self.terminal_rx.changed() => {
+                    // The biased read above was pending. Do not wait for new
+                    // traffic once a failed Pong has closed the write side.
+                    if changed.is_err() || self.shared.is_draining() {
+                        self.shared.terminate(TerminalCause::ConnectionClosed);
+                        self.shared.cancel.cancel();
                     }
                 }
             }
