@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Prevented automatic frames and shutdown flushes after a failed split write. Idle and heartbeat timeouts that claim the connection first retain their error through transport release.
 - Stopped Tokio split delivery at the first peer Close and preserved control frames before a detected parse error when output fails.
+- Fixed stuck Tokio split handles and retained transports when the runtime discards the connection driver. Dropping either half now interrupts closing waits, and buffered data stops at the local Close deadline once teardown begins.
 
 ## [3.2.0] - 2026-12-05
 

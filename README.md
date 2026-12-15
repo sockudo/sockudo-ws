@@ -225,6 +225,10 @@ If a transport write or flush fails on an open Tokio split connection, all furth
 
 Draining ends at the first read that would wait, EOF, a read error, a peer Close, or `close_timeout` measured from the write failure. Zero disables draining. Once the reader has detected a parse error, it still delivers the valid prefix in order and reports the error once, even after transport release. An accepted Close ends delivery and discards any later frames or error. Explicit Close writes, encoding failures and cancelled partial sends do not start a drain.
 
+Keep the Tokio runtime that started the driver running while using either half. Dropping a half stops new I/O and interrupts the driver's waits for the write lock, flush or shutdown. If the runtime discards the driver task, even before its first poll, the driver releases the transport and wakes both halves. An idle or heartbeat timeout that already won the race keeps its original error.
+
+An individual operation can fail and `is_closed()` can become true before cleanup finishes. The driver releases the transport before publishing the final connection error. A successful `close()` only confirms that the local Close frame was flushed.
+
 ### HTTP/1.1 Custom Headers
 
 HTTP/1.1 clients can attach application headers to the WebSocket upgrade request. Sockudo validates
@@ -1099,7 +1103,7 @@ writer.flush().await?;  // Flush accepted application writes
 - Application sends and the connection driver share the encoder and write buffer under an async sink mutex
 - A bounded control queue provides backpressure under Ping floods
 - Pong and Close responses progress without later application `send()`/`flush()`
-- Dropping either half cancels the driver; EOF/Close/timeout propagates to both
+- Dropping either half requests cancellation, including during the closing handshake
 - The transport mutex is never held across an await; the async sink mutex remains held while writing and flushing a frame
 
 ### Message Types

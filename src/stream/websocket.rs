@@ -2114,8 +2114,13 @@ where
     /// Split into concurrently usable read and write handles.
     ///
     /// This starts one connection-scoped Tokio task for control writes, serialized
-    /// with application writes through a shared async sink mutex. Dropping either
-    /// returned half cancels that task.
+    /// with application writes through a shared async sink mutex. Keep the
+    /// runtime running while using the halves. Dropping either half cancels
+    /// the connection, including waits during the closing handshake.
+    ///
+    /// If the runtime drops the task, the driver releases the transport and
+    /// wakes both halves. A failed operation or a true `is_closed()` result
+    /// can precede transport release.
     ///
     /// Queued output is not transferred: finish flushing any fed messages before
     /// splitting. A control message retained by a cancelled read is not transferred
@@ -3713,6 +3718,8 @@ where
     /// This allows concurrent reading and writing from different tasks. The
     /// transport is synchronized only while polling individual I/O operations,
     /// matching Tokio's generic split behavior.
+    /// The driver lifetime and cancellation rules are the same as for
+    /// [uncompressed streams](WebSocketStream::split).
     ///
     /// Both halves maintain compression/decompression state independently:
     /// - Reader has the decoder for decompressing incoming messages
