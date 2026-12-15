@@ -168,7 +168,7 @@ async fn split_reports_terminal_cause_before_notification(#[case] cause: Termina
     let expected = cause.error().to_string();
 
     let observed = inspect_before_terminal_notification(shared, cause, move || {
-        matches!(reader.take_terminal(), Some(Some(Err(error))) if error.to_string() == expected)
+        matches!(reader.next().now_or_never(), Some(Some(Err(error))) if error.to_string() == expected)
             && writer
                 .core
                 .current_error()
@@ -202,7 +202,7 @@ async fn compressed_split_reports_terminal_cause_before_notification(#[case] cau
     let expected = cause.error().to_string();
 
     let observed = inspect_before_terminal_notification(shared, cause, move || {
-        matches!(reader.take_terminal(), Some(Some(Err(error))) if error.to_string() == expected)
+        matches!(reader.next().now_or_never(), Some(Some(Err(error))) if error.to_string() == expected)
             && writer
                 .core
                 .current_error()

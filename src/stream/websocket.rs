@@ -1511,7 +1511,7 @@ impl TerminalCause {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum ControlRequest {
     Ping(Bytes, super::clock::Instant),
     Pong(Bytes, super::clock::Instant),
@@ -1578,6 +1578,12 @@ impl SplitShared {
             self.status.load(Ordering::Acquire),
             SPLIT_OPEN | SPLIT_LOCAL_CLOSING | SPLIT_PEER_CLOSING | SPLIT_READ_ERROR_PENDING
         ) && !self.cancel.is_cancelled()
+    }
+
+    fn begin_read_error(&self) {
+        if !self.transition_from_open(SPLIT_READ_ERROR_PENDING) && self.is_draining() {
+            self.request_finish();
+        }
     }
 
     fn is_local_closing(&self) -> bool {
@@ -1944,6 +1950,71 @@ impl SplitEncoder for Protocol {
     }
 }
 
+// A control message stays here across a cancelled channel reservation. Once
+// Close is delivered, only driver completion may follow it, even if another
+// transport read would be immediately ready.
+enum SplitReadState {
+    Reading,
+    Pending(ControlRequest),
+    PeerClosed,
+    Done,
+}
+
+impl SplitReadState {
+    async fn resume(
+        &mut self,
+        shared: &SplitShared,
+        tx: &mpsc::Sender<ControlRequest>,
+        before_parse_error: bool,
+    ) -> Option<Result<Message>> {
+        match self {
+            Self::Done => return None,
+            Self::PeerClosed | Self::Reading => return self.finish(shared).await,
+            Self::Pending(_) => {}
+        }
+        let permit = if shared.can_write() {
+            tx.reserve().await.ok()
+        } else {
+            None
+        };
+        let Self::Pending(request) = std::mem::replace(self, Self::Reading) else {
+            unreachable!("control delivery requires a pending frame");
+        };
+        // The driver closes the queue when output fails. Previously accepted
+        // controls still belong to the reader, including a valid prefix of a
+        // batch that ended in a parse error.
+        if let Some(permit) = permit {
+            permit.send(request.clone());
+        } else if !before_parse_error
+            && !shared.is_draining()
+            && !matches!(request, ControlRequest::PeerClose(_))
+        {
+            return self.finish(shared).await;
+        }
+        Some(Ok(match request {
+            ControlRequest::Ping(data, _) => Message::Ping(data),
+            ControlRequest::Pong(data, _) => Message::Pong(data),
+            ControlRequest::PeerClose(reason) => {
+                *self = Self::PeerClosed;
+                if shared.is_draining() {
+                    shared.request_finish();
+                }
+                Message::Close(reason)
+            }
+            _ => unreachable!("only received control frames are delivered"),
+        }))
+    }
+
+    async fn finish(&mut self, shared: &SplitShared) -> Option<Result<Message>> {
+        let cause = shared.wait_for_terminal().await;
+        *self = Self::Done;
+        match cause {
+            TerminalCause::ConnectionClosed => None,
+            _ => Some(Err(cause.error())),
+        }
+    }
+}
+
 /// The read half of a split WebSocket stream.
 pub struct SplitReader<S> {
     reader: SplitTransport<S>,
@@ -1956,13 +2027,10 @@ pub struct SplitReader<S> {
     pending_ping_batch: Vec<Message>,
     // Deliver successfully parsed messages before a later parse failure.
     pending_parse_error: Option<Error>,
-    // Driver notification for the control message in `pending_message`,
-    // retained while a cancelled call waited for queue capacity.
-    pending_request: Option<ControlRequest>,
+    read_state: SplitReadState,
     control_tx: mpsc::Sender<ControlRequest>,
     terminal_rx: watch::Receiver<()>,
     shared: Arc<SplitShared>,
-    terminal_reported: bool,
 }
 
 /// The write half of a split WebSocket stream.
@@ -2030,11 +2098,10 @@ where
                 pending_message: self.pending_message,
                 pending_ping_batch: self.pending_ping_batch,
                 pending_parse_error: self.pending_parse_error,
-                pending_request: None,
+                read_state: SplitReadState::Reading,
                 control_tx: control_tx.clone(),
                 terminal_rx,
                 shared: shared.clone(),
-                terminal_reported: false,
             },
             SplitWriter {
                 core: SplitWriterCore {
@@ -2065,14 +2132,18 @@ where
     /// processing. A terminal heartbeat/idle cause is yielded once as an error.
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
-            if self.terminal_reported {
-                return None;
-            }
-            if self.pending_parse_error.is_none()
-                && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING
+            if !matches!(self.read_state, SplitReadState::Reading)
+                || (self.pending_parse_error.is_none()
+                    && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING)
             {
-                self.shared.wait_for_terminal().await;
-                return self.take_terminal().expect("terminal cause published");
+                return self
+                    .read_state
+                    .resume(
+                        &self.shared,
+                        &self.control_tx,
+                        self.pending_parse_error.is_some(),
+                    )
+                    .await;
             }
 
             let message = if let Some(msg) = self
@@ -2098,7 +2169,7 @@ where
                     }
                     Err(error) => {
                         self.pending_parse_error = Some(error);
-                        self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
+                        self.shared.begin_read_error();
                         None
                     }
                 }
@@ -2107,46 +2178,23 @@ where
             };
 
             if let Some(msg) = message {
-                // A request left by a cancelled call already carries this
-                // message's receive time and state transition.
-                let request = match &msg {
-                    Message::Ping(data) => self.pending_request.take().unwrap_or_else(|| {
-                        ControlRequest::Ping(data.clone(), super::clock::Instant::now())
-                    }),
-                    Message::Pong(data) => self.pending_request.take().unwrap_or_else(|| {
-                        ControlRequest::Pong(data.clone(), super::clock::Instant::now())
-                    }),
-                    Message::Close(reason) => match self.pending_request.take() {
-                        Some(request) => request,
-                        None => {
-                            self.shared.transition_from_open(SPLIT_PEER_CLOSING);
-                            self.pending_message = None;
-                            self.pending_ping_batch.clear();
-                            self.pending_parse_error = None;
-                            self.read_buf.clear();
-                            ControlRequest::PeerClose(reason.clone())
-                        }
-                    },
+                let request = match msg {
+                    Message::Ping(data) => ControlRequest::Ping(data, super::clock::Instant::now()),
+                    Message::Pong(data) => ControlRequest::Pong(data, super::clock::Instant::now()),
+                    Message::Close(reason) => {
+                        self.shared.transition_from_open(SPLIT_PEER_CLOSING);
+                        self.pending_ping_batch.clear();
+                        self.pending_parse_error = None;
+                        self.read_buf.clear();
+                        ControlRequest::PeerClose(reason)
+                    }
                     _ => {
-                        // Data frames only need to refresh the inactivity clock; a
-                        // relaxed store avoids a channel round trip per message.
                         self.shared.note_inbound();
                         return Some(Ok(msg));
                     }
                 };
-                // Waiting for queue capacity may be cancelled, and the coop budget
-                // can make it wait even with capacity free. The reader keeps the
-                // message and request until the driver accepts them.
-                self.pending_message = Some(msg);
-                self.pending_request = Some(request);
-                let Ok(permit) = self.control_tx.reserve().await else {
-                    self.pending_message = None;
-                    self.pending_request = None;
-                    self.shared.request_finish();
-                    continue;
-                };
-                permit.send(self.pending_request.take().expect("hand-off request"));
-                return self.pending_message.take().map(Ok);
+                self.read_state = SplitReadState::Pending(request);
+                continue;
             }
 
             if self.pending_parse_error.is_some() {
@@ -2155,7 +2203,7 @@ where
                 if let Ok(permit) = self.control_tx.reserve().await {
                     permit.send(ControlRequest::ReadError);
                 }
-                self.terminal_reported = true;
+                self.read_state = SplitReadState::Done;
                 return self.pending_parse_error.take().map(Err);
             }
 
@@ -2195,19 +2243,10 @@ where
         }
     }
 
-    fn take_terminal(&mut self) -> Option<Option<Result<Message>>> {
-        let cause = self.shared.terminal_cause()?;
-        self.terminal_reported = true;
-        match cause {
-            TerminalCause::HeartbeatTimeout => Some(Some(Err(Error::HeartbeatTimeout))),
-            TerminalCause::IdleTimeout => Some(Some(Err(Error::IdleTimeout))),
-            TerminalCause::ConnectionClosed => Some(None),
-        }
-    }
-
     /// Check whether the connection is closing or closed.
     pub fn is_closed(&self) -> bool {
-        self.terminal_reported || (self.pending_parse_error.is_none() && !self.shared.is_open())
+        matches!(self.read_state, SplitReadState::Done)
+            || (self.pending_parse_error.is_none() && !self.shared.is_open())
     }
 }
 
@@ -2375,17 +2414,14 @@ async fn split_writer_driver<S, E>(
         }
         if status == SPLIT_DRAINING {
             pending_write.set(None);
-            // Keep accepting control hand-offs without writing. Bound
-            // the lifetime even if the application stops polling.
+            // Release any reader waiting for control capacity. It can deliver
+            // buffered frames locally once automatic writes have stopped.
+            control_rx.close();
             tokio::select! {
                 biased;
-                _ = shared.cancel.cancelled() => {}
+                () = shared.cancel.cancelled() => {}
                 _ = terminal_rx.wait_for(|_| !shared.is_draining()) => {}
-                _ = tokio::time::sleep(Duration::from_secs(config.close_timeout.into())) => {}
-                _ = async {
-                    while let Some(ControlRequest::Ping(..) | ControlRequest::Pong(..)) =
-                        control_rx.recv().await {}
-                } => {}
+                () = tokio::time::sleep(Duration::from_secs(config.close_timeout.into())) => {}
             }
             shared.request_finish();
             break;
@@ -3531,14 +3567,10 @@ pub struct CompressedSplitReader<S> {
     pending_messages: Vec<Message>,
     // Deliver successfully parsed messages before a later parse failure.
     pending_parse_error: Option<Error>,
-    // Driver notification for the control message on top of
-    // `pending_messages`, retained while a cancelled call waited for queue
-    // capacity.
-    pending_request: Option<ControlRequest>,
+    read_state: SplitReadState,
     control_tx: mpsc::Sender<ControlRequest>,
     terminal_rx: watch::Receiver<()>,
     shared: Arc<SplitShared>,
-    terminal_reported: bool,
 }
 
 /// The write half of a split compressed WebSocket stream
@@ -3652,11 +3684,10 @@ where
                 has_unprocessed_read_data: self.has_unprocessed_read_data,
                 pending_messages: self.pending_messages,
                 pending_parse_error: self.pending_parse_error,
-                pending_request: None,
+                read_state: SplitReadState::Reading,
                 control_tx: control_tx.clone(),
                 terminal_rx,
                 shared: shared.clone(),
-                terminal_reported: false,
             },
             CompressedSplitWriter {
                 core: SplitWriterCore {
@@ -3681,56 +3712,38 @@ where
     /// This method NEVER blocks the writer - true concurrent I/O!
     pub async fn next(&mut self) -> Option<Result<Message>> {
         loop {
-            if self.terminal_reported {
-                return None;
-            }
-            if self.pending_parse_error.is_none()
-                && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING
+            if !matches!(self.read_state, SplitReadState::Reading)
+                || (self.pending_parse_error.is_none()
+                    && self.shared.status.load(Ordering::Acquire) >= SPLIT_FINISHING)
             {
-                self.shared.wait_for_terminal().await;
-                return self.take_terminal().expect("terminal cause published");
+                return self
+                    .read_state
+                    .resume(
+                        &self.shared,
+                        &self.control_tx,
+                        self.pending_parse_error.is_some(),
+                    )
+                    .await;
             }
 
             if let Some(msg) = self.pending_messages.pop() {
-                // A request left by a cancelled call already carries this
-                // message's receive time and state transition.
-                let request = match &msg {
-                    Message::Ping(data) => self.pending_request.take().unwrap_or_else(|| {
-                        ControlRequest::Ping(data.clone(), super::clock::Instant::now())
-                    }),
-                    Message::Pong(data) => self.pending_request.take().unwrap_or_else(|| {
-                        ControlRequest::Pong(data.clone(), super::clock::Instant::now())
-                    }),
-                    Message::Close(reason) => match self.pending_request.take() {
-                        Some(request) => request,
-                        None => {
-                            self.shared.transition_from_open(SPLIT_PEER_CLOSING);
-                            self.pending_messages.clear();
-                            self.pending_parse_error = None;
-                            self.read_buf.clear();
-                            ControlRequest::PeerClose(reason.clone())
-                        }
-                    },
+                let request = match msg {
+                    Message::Ping(data) => ControlRequest::Ping(data, super::clock::Instant::now()),
+                    Message::Pong(data) => ControlRequest::Pong(data, super::clock::Instant::now()),
+                    Message::Close(reason) => {
+                        self.shared.transition_from_open(SPLIT_PEER_CLOSING);
+                        self.pending_messages.clear();
+                        self.pending_parse_error = None;
+                        self.read_buf.clear();
+                        ControlRequest::PeerClose(reason)
+                    }
                     _ => {
-                        // Data frames only need to refresh the inactivity clock; a
-                        // relaxed store avoids a channel round trip per message.
                         self.shared.note_inbound();
                         return Some(Ok(msg));
                     }
                 };
-                // Waiting for queue capacity may be cancelled, and the coop budget
-                // can make it wait even with capacity free. The reader keeps the
-                // message and request until the driver accepts them.
-                self.pending_messages.push(msg);
-                self.pending_request = Some(request);
-                let Ok(permit) = self.control_tx.reserve().await else {
-                    self.pending_messages.pop();
-                    self.pending_request = None;
-                    self.shared.request_finish();
-                    continue;
-                };
-                permit.send(self.pending_request.take().expect("hand-off request"));
-                return self.pending_messages.pop().map(Ok);
+                self.read_state = SplitReadState::Pending(request);
+                continue;
             }
 
             if self.pending_parse_error.is_some() {
@@ -3739,7 +3752,7 @@ where
                 if let Ok(permit) = self.control_tx.reserve().await {
                     permit.send(ControlRequest::ReadError);
                 }
-                self.terminal_reported = true;
+                self.read_state = SplitReadState::Done;
                 return self.pending_parse_error.take().map(Err);
             }
 
@@ -3764,7 +3777,7 @@ where
                     Err(error) => {
                         self.pending_messages.reverse();
                         self.pending_parse_error = Some(error);
-                        self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
+                        self.shared.begin_read_error();
                         continue;
                     }
                 }
@@ -3800,7 +3813,7 @@ where
                                 Err(error) => {
                                     self.pending_messages.reverse();
                                     self.pending_parse_error = Some(error);
-                                    self.shared.transition_from_open(SPLIT_READ_ERROR_PENDING);
+                                    self.shared.begin_read_error();
                                 }
                             }
                         },
@@ -3821,18 +3834,9 @@ where
         }
     }
 
-    fn take_terminal(&mut self) -> Option<Option<Result<Message>>> {
-        let cause = self.shared.terminal_cause()?;
-        self.terminal_reported = true;
-        match cause {
-            TerminalCause::HeartbeatTimeout => Some(Some(Err(Error::HeartbeatTimeout))),
-            TerminalCause::IdleTimeout => Some(Some(Err(Error::IdleTimeout))),
-            TerminalCause::ConnectionClosed => Some(None),
-        }
-    }
-
     pub fn is_closed(&self) -> bool {
-        self.terminal_reported || (self.pending_parse_error.is_none() && !self.shared.is_open())
+        matches!(self.read_state, SplitReadState::Done)
+            || (self.pending_parse_error.is_none() && !self.shared.is_open())
     }
 }
 

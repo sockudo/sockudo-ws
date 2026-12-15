@@ -210,3 +210,124 @@ async fn failed_flush_starts_drain_deadline_on_idle_driver() {
     assert!(peer.write_all(b"\x82\x01y").await.is_err());
     assert!(reader.next().await.is_none());
 }
+
+macro_rules! split_control_cases {
+    ($module:ident, $client:expr) => {
+        mod $module {
+            use super::*;
+            use std::time::Duration;
+            use tokio::io::AsyncReadExt;
+            use tokio::time::timeout;
+
+            #[rstest::rstest]
+            #[case::open(false)]
+            #[case::draining(true)]
+            #[tokio::test]
+            async fn close_ends_input_before_the_next_read(#[case] draining: bool) {
+                // Two immediately ready reads, with no driver turn between calls.
+                let input = (&b"\x88\x00"[..]).chain(&b"\x82\x01x"[..]);
+                let (output, peer) = tokio::io::duplex(64);
+                let (mut reader, mut writer) =
+                    ($client)(tokio::io::join(input, output), Config::default()).split();
+                let mut peer = Some(peer);
+                if draining {
+                    drop(peer.take());
+                    assert!(writer.send_text("fail").await.is_err());
+                }
+                assert!(reader.next().await.unwrap().unwrap().is_close());
+                // Cancelling a wait for the reply must not reopen input.
+                assert!(futures_util::poll!(std::pin::pin!(reader.next())).is_pending());
+                assert!(reader.next().await.is_none());
+                if let Some(mut peer) = peer {
+                    let mut reply = Vec::new();
+                    peer.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(reply.len(), 6);
+                    assert_eq!(reply[0], 0x88);
+                }
+            }
+
+            #[tokio::test]
+            async fn failed_send_releases_a_waiting_control_handoff() {
+                let (input, mut peer) = tokio::io::duplex(512);
+                let (output, other) = tokio::io::duplex(64);
+                drop(other);
+                let (mut reader, mut writer) =
+                    ($client)(tokio::io::join(input, output), Config::default()).split();
+                peer.write_all(&b"\x8a\x00".repeat(64)).await.unwrap();
+                // Fill the queue without letting the driver consume it. Keep
+                // the blocked reservation alive through the write failure.
+                tokio::task::unconstrained(async {
+                    for _ in 0..64 {
+                        let mut next = std::pin::pin!(reader.next());
+                        if futures_util::poll!(&mut next).is_pending() {
+                            assert!(writer.send_text("fail").await.is_err());
+                            let msg = timeout(Duration::from_secs(1), next).await.unwrap();
+                            assert!(msg.unwrap().unwrap().is_pong());
+                            return;
+                        }
+                    }
+                    panic!("expected a waiting hand-off");
+                })
+                .await;
+            }
+
+            #[tokio::test]
+            async fn failed_send_drains_controls_and_stops_at_pending() {
+                let (input, mut peer) = tokio::io::duplex(512);
+                let (output, other) = tokio::io::duplex(64);
+                drop(other);
+                let (mut reader, mut writer) =
+                    ($client)(tokio::io::join(input, output), Config::default()).split();
+                peer.write_all(&b"\x89\x00\x8a\x00".repeat(40))
+                    .await
+                    .unwrap();
+                assert!(writer.send_text("fail").await.is_err());
+                timeout(Duration::from_secs(1), async {
+                    for _ in 0..40 {
+                        assert!(reader.next().await.unwrap().unwrap().is_ping());
+                        assert!(reader.next().await.unwrap().unwrap().is_pong());
+                    }
+                    assert!(reader.next().await.is_none());
+                })
+                .await
+                .unwrap();
+            }
+        }
+    };
+}
+
+split_control_cases!(plain, WebSocketStream::client);
+
+#[cfg(feature = "permessage-deflate")]
+split_control_cases!(compressed, |io, config| {
+    sockudo_ws::CompressedWebSocketStream::client(io, config, Default::default())
+});
+
+#[cfg(feature = "permessage-deflate")]
+#[tokio::test]
+async fn failed_pong_preserves_controls_before_a_parse_error() {
+    use tokio::io::AsyncReadExt;
+
+    let (input, mut peer) = tokio::io::duplex(64);
+    let (output, other) = tokio::io::duplex(64);
+    drop(other);
+    let (mut reader, _writer) = sockudo_ws::CompressedWebSocketStream::client(
+        tokio::io::join(input, output),
+        Config::default(),
+        Default::default(),
+    )
+    .split();
+    peer.write_all(b"\x89\x011\x89\x012\x82\x01a\x83\x00")
+        .await
+        .unwrap();
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"1");
+    // Wait until the driver has released the transport before taking the tail.
+    assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"2");
+    assert_eq!(reader.next().await.unwrap().unwrap().as_bytes(), b"a");
+    assert!(matches!(
+        reader.next().await,
+        Some(Err(Error::InvalidFrame(_)))
+    ));
+    assert!(reader.next().await.is_none());
+}
