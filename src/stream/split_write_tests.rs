@@ -9,8 +9,8 @@ use std::task::{Context, Poll, Wake, Waker};
 use tokio::io::AsyncWrite;
 use tokio_util::sync::CancellationToken;
 
-use super::{TerminalCause, write_split_bytes};
-use crate::Error;
+use super::{TerminalCause, WebSocketStream, write_split_bytes};
+use crate::{Config, Error, Message};
 
 #[derive(Default)]
 struct WakeCount(AtomicUsize);
@@ -168,6 +168,50 @@ impl AsyncWrite for PartialWrite {
     }
 }
 
+#[tokio::test]
+async fn queued_flush_skips_the_transport_after_a_partial_write_fails() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let io = tokio::io::join(tokio::io::empty(), PartialWrite(calls.clone()));
+    let (_reader, writer) = WebSocketStream::client(io, Config::default()).split();
+    let mut sink = writer.core.sink.lock().await;
+    let mut flush = std::pin::pin!(writer.core.flush());
+    assert!(futures_util::poll!(&mut flush).is_pending());
+
+    let result = sink
+        .write_frame(&writer.core.shared, |encoder, buf| {
+            encoder.encode_message(&Message::text("partial"), buf)
+        })
+        .await;
+    assert!(matches!(result, Err(Error::ConnectionClosed)));
+    drop(sink);
+
+    assert!(matches!(flush.await, Err(Error::ConnectionClosed)));
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn encoding_failure_stops_output_without_draining_ready_input() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let io = tokio::io::join(&b"\x82\x01x"[..], PartialWrite(calls.clone()));
+    let (mut reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    let mut sink = writer.core.sink.lock().await;
+    let result = sink
+        .write_application_frame(&writer.core.shared, |_, _| {
+            Err(Error::InvalidFrame("encoding failed"))
+        })
+        .await;
+    assert!(matches!(
+        result,
+        Err(Error::InvalidFrame("encoding failed"))
+    ));
+    drop(sink);
+
+    assert!(writer.is_closed());
+    assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+    assert!(reader.next().await.is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
 #[rstest::rstest]
 #[case::timeout(false)]
 #[case::pong_after_eof(true)]
@@ -177,7 +221,7 @@ async fn no_control_io_follows_a_failed_partial_send(#[case] eof: bool) {
         SplitControlFrame, SplitShared, SplitSink, SplitTransport, timeout_close,
         write_split_control,
     };
-    use crate::{Config, Message, Role, protocol::Protocol};
+    use crate::{Role, protocol::Protocol};
 
     let calls = Arc::new(AtomicUsize::new(0));
     let (transport, writer) = SplitTransport::pair(PartialWrite(calls.clone()));
@@ -254,7 +298,7 @@ impl Drop for FailingDuringDrop {
 #[tokio::test]
 async fn timeout_owns_the_cause_while_a_busy_sink_fails(#[case] cause: TerminalCause) {
     use super::{SplitDriver, SplitShared, SplitSink, SplitTransport, timeout_close};
-    use crate::{Config, Role, protocol::Protocol};
+    use crate::{Role, protocol::Protocol};
     let shared = SplitShared::new(false, false, 1);
     let io = tokio::io::join(FailingDuringDrop(shared.clone()), tokio::io::sink());
     let (transport, writer) = SplitTransport::pair(io);
