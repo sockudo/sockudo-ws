@@ -2134,11 +2134,10 @@ where
         ));
 
         tokio::spawn(split_writer_driver(
-            transport,
+            SplitDriver::new(transport, shared.clone()),
             sink.clone(),
             self.config,
             control_rx,
-            shared.clone(),
         ));
 
         (
@@ -2441,16 +2440,58 @@ where
     (frame, result)
 }
 
-async fn split_writer_driver<S, E>(
+// Construct this before spawning: a runtime may discard the task without
+// polling it. A stream taken for shutdown lives in the borrowing future and
+// is dropped before this guard, including on cancellation.
+struct SplitDriver<S> {
     transport: SplitTransport<S>,
+    terminal: SplitTerminal,
+}
+
+struct SplitTerminal {
+    shared: Arc<SplitShared>,
+    cause: TerminalCause,
+}
+
+impl<S> SplitDriver<S> {
+    fn new(transport: SplitTransport<S>, shared: Arc<SplitShared>) -> Self {
+        Self {
+            transport,
+            terminal: SplitTerminal {
+                shared,
+                cause: TerminalCause::ConnectionClosed,
+            },
+        }
+    }
+}
+
+impl<S> Drop for SplitDriver<S> {
+    fn drop(&mut self) {
+        self.terminal.shared.request_finish();
+        self.transport.release();
+    }
+}
+
+// Field destruction runs after SplitDriver::drop, even if the stream's
+// destructor unwinds. Publish the cause before signalling cancellation.
+impl Drop for SplitTerminal {
+    fn drop(&mut self) {
+        self.shared.terminate(self.cause);
+        self.shared.cancel.cancel();
+    }
+}
+
+async fn split_writer_driver<S, E>(
+    mut driver: SplitDriver<S>,
     sink: SharedSink<SplitTransport<S>, E>,
     config: Config,
     mut control_rx: mpsc::Receiver<ControlRequest>,
-    shared: Arc<SplitShared>,
 ) where
     S: AsyncWrite + Unpin,
     E: SplitEncoder,
 {
+    let shared = &driver.terminal.shared;
+    let transport = &driver.transport;
     let epoch = shared.epoch;
     let mut heartbeat = Heartbeat::new(&config, 0);
     let mut closing_deadline = None;
@@ -2511,29 +2552,25 @@ async fn split_writer_driver<S, E>(
                     // Include acquiring the sink in the original closing budget.
                     match tokio::time::timeout_at(deadline, sink.lock()).await {
                         Ok(_guard) if shared.can_write() => {
-                            let mut stream = transport.begin_close();
+                            let mut stream = transport.take_for_shutdown();
                             let _ = bounded_shutdown_until(&mut stream, deadline).await;
-                            transport.finish_close(stream, || {
-                                shared.terminate(TerminalCause::ConnectionClosed)
-                            });
                         }
                         _ => break,
                     }
-                    shared.cancel.cancel();
                     return;
                 }
                 if !shared.is_local_closing() {
                     pending_write.set(Some(write_split_control(
                         sink.clone(),
                         SplitControlFrame::Close(peer_close_reason.take()),
-                        &shared,
+                        shared,
                     )));
                 }
             } else if let Some(payload) = pending_pong.take() {
                 pending_write.set(Some(write_split_control(
                     sink.clone(),
                     SplitControlFrame::Pong(payload),
-                    &shared,
+                    shared,
                 )));
             }
         }
@@ -2619,12 +2656,8 @@ async fn split_writer_driver<S, E>(
                     let deadline = closing_deadline.expect("enabled close timer has a deadline");
                     // The closing budget has expired. Poll shutdown once so an
                     // immediately ready transport still gets an orderly close.
-                    let mut stream = transport.begin_close();
+                    let mut stream = transport.take_for_shutdown();
                     let _ = bounded_shutdown_until(&mut stream, deadline).await;
-                    transport.finish_close(stream, || {
-                        shared.terminate(TerminalCause::ConnectionClosed)
-                    });
-                    shared.cancel.cancel();
                     return;
                 }
                 break;
@@ -2653,7 +2686,7 @@ async fn split_writer_driver<S, E>(
                             pending_write.set(Some(write_split_control(
                                 sink.clone(),
                                 SplitControlFrame::Ping(payload),
-                                &shared,
+                                shared,
                             )));
                         }
                         continue;
@@ -2670,7 +2703,14 @@ async fn split_writer_driver<S, E>(
                     ),
                     _ => continue,
                 };
-                if timeout_close(&transport, &sink, &config, code, reason, &shared, cause).await {
+                if timeout_close(
+                    transport,
+                    &sink,
+                    &config,
+                    (code, reason, cause),
+                    shared,
+                    &mut driver.terminal.cause,
+                ).await {
                     return;
                 }
             }
@@ -2696,8 +2736,6 @@ async fn split_writer_driver<S, E>(
             }
         }
     }
-    transport.close_with(|| shared.terminate(TerminalCause::ConnectionClosed));
-    shared.cancel.cancel();
 }
 
 async fn write_split_bytes<W>(
@@ -2748,10 +2786,9 @@ async fn timeout_close<S, E>(
     transport: &SplitTransport<S>,
     sink: &SharedSink<SplitTransport<S>, E>,
     config: &Config,
-    code: u16,
-    reason: &str,
+    (code, reason, cause): (u16, &str, TerminalCause),
     shared: &SplitShared,
-    cause: TerminalCause,
+    terminal: &mut TerminalCause,
 ) -> bool
 where
     S: AsyncWrite + Unpin,
@@ -2764,10 +2801,12 @@ where
     if !shared.transition_from_open(SPLIT_FINISHING) {
         return false;
     }
+    *terminal = cause;
+    // A held sink may contain a partial frame. Do not append Close to it.
     if let Ok(mut guard) = guard {
         // Stop reads before the Close write and shutdown. Otherwise a concurrent
         // EOF could replace the already-expired timeout with ConnectionClosed.
-        let mut stream = transport.begin_close();
+        let mut stream = transport.take_for_shutdown();
         let close = Message::Close(Some(CloseReason::new(code, bounded_close_reason(reason))));
         if guard
             .encode_frame(|encoder, buf| encoder.encode_message(&close, buf))
@@ -2784,15 +2823,7 @@ where
             let _ = bounded_shutdown_until(&mut stream, deadline).await;
         }
         guard.buf.clear();
-        // Keep the sink locked until the stream is gone and the typed cause
-        // is visible to queued senders and readers.
-        transport.finish_close(stream, || shared.terminate(cause));
-    } else {
-        // A held sink may contain a partial frame. Do not append Close to it.
-        transport.close_with(|| shared.terminate(cause));
     }
-    // Wake a blocked sender only after the typed cause has been published.
-    shared.cancel.cancel();
     true
 }
 
@@ -3715,11 +3746,10 @@ where
         )));
 
         tokio::spawn(split_writer_driver(
-            transport,
+            SplitDriver::new(transport, shared.clone()),
             sink.clone(),
             self.config,
             control_rx,
-            shared.clone(),
         ));
 
         (

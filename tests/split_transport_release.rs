@@ -7,8 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use sockudo_ws::{Config, Error, WebSocketStream};
-use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::Notify;
 
 struct WriteGate {
@@ -23,6 +24,7 @@ struct WriteGate {
 struct GatedIo {
     input: DuplexStream,
     fail_flush: bool,
+    panic_on_write: bool,
     drop_gate: Option<(Arc<Notify>, std::sync::mpsc::Receiver<()>)>,
     gate: Arc<WriteGate>,
 }
@@ -43,6 +45,7 @@ impl AsyncWrite for GatedIo {
         _cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
+        assert!(!self.panic_on_write, "injected control write panic");
         let count = bytes.len().min(self.gate.remaining.load(Ordering::Relaxed));
         if count == 0 {
             self.gate.blocked.notify_one();
@@ -99,12 +102,83 @@ fn connection(write_limit: usize) -> (GatedIo, DuplexStream, Arc<WriteGate>) {
         GatedIo {
             input,
             fail_flush: false,
+            panic_on_write: false,
             drop_gate: None,
             gate: gate.clone(),
         },
         peer,
         gate,
     )
+}
+
+#[rstest::rstest]
+#[case::before_first_poll(false)]
+#[case::during_pong(true)]
+fn losing_the_driver_releases_io_and_stops_both_halves(#[case] started: bool) {
+    let (io, mut peer, gate) = connection(0);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let (mut reader, mut writer) = {
+        let _entered = runtime.enter();
+        WebSocketStream::client(io, Config::default()).split()
+    };
+    if started {
+        runtime.block_on(async {
+            peer.write_all(b"\x89\x00").await.unwrap();
+            assert!(reader.next().await.unwrap().unwrap().is_ping());
+            gate.blocked.notified().await;
+        });
+    }
+    drop(runtime);
+    assert!(gate.dropped.load(Ordering::Relaxed));
+    assert!(reader.is_closed() && writer.is_closed());
+    assert!(matches!(reader.next().now_or_never(), Some(None)));
+    assert!(matches!(
+        writer.send_text("late").now_or_never(),
+        Some(Err(Error::ConnectionClosed))
+    ));
+}
+
+#[cfg(panic = "unwind")]
+#[tokio::test(start_paused = true)]
+async fn panicking_pong_releases_the_poisoned_transport_and_wakes_the_reader() {
+    let (mut io, mut peer, gate) = connection(64);
+    io.panic_on_write = true;
+    let (mut reader, _writer) = WebSocketStream::client(io, Config::default()).split();
+    peer.write_all(b"\x89\x00").await.unwrap();
+    assert!(reader.next().await.unwrap().unwrap().is_ping());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), reader.next())
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(gate.dropped.load(Ordering::Relaxed));
+}
+
+#[cfg(feature = "test-util")]
+#[test]
+fn losing_the_driver_during_shutdown_preserves_the_timeout() {
+    let (io, _peer, gate) = connection(usize::MAX);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let (mut reader, _writer) = runtime.block_on(async {
+        let config = Config::builder().auto_ping(false).idle_timeout(1).build();
+        let halves = WebSocketStream::client(io, config).split();
+        gate.shutdown_started.notified().await;
+        halves
+    });
+    drop(runtime);
+    assert!(gate.dropped.load(Ordering::Relaxed));
+    assert!(matches!(
+        reader.next().now_or_never(),
+        Some(Some(Err(Error::IdleTimeout)))
+    ));
 }
 
 #[tokio::test]
@@ -134,7 +208,7 @@ async fn cancelling_a_pending_flush_prevents_a_second_transport_poll() {
 #[case::pending_parse_error(b"\x82\x01a\x83\x00")]
 #[tokio::test(start_paused = true)]
 async fn failed_flush_during_read_close_stops_output_and_releases_io(#[case] bytes: &[u8]) {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncReadExt;
 
     let (mut io, mut peer, gate) = connection(64);
     io.fail_flush = true;

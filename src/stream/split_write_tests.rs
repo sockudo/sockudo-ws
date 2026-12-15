@@ -216,10 +216,9 @@ async fn no_control_io_follows_a_failed_partial_send(#[case] eof: bool) {
             &transport,
             &sink,
             &Config::default(),
-            1001,
-            "idle",
+            (1001, "idle", TerminalCause::IdleTimeout),
             &shared,
-            TerminalCause::IdleTimeout,
+            &mut TerminalCause::ConnectionClosed,
         )
         .await;
     }
@@ -254,7 +253,7 @@ impl Drop for FailingDuringDrop {
 #[case::heartbeat(TerminalCause::HeartbeatTimeout)]
 #[tokio::test]
 async fn timeout_owns_the_cause_while_a_busy_sink_fails(#[case] cause: TerminalCause) {
-    use super::{SplitShared, SplitSink, SplitTransport, timeout_close};
+    use super::{SplitDriver, SplitShared, SplitSink, SplitTransport, timeout_close};
     use crate::{Config, Role, protocol::Protocol};
     let shared = SplitShared::new(false, false, 1);
     let io = tokio::io::join(FailingDuringDrop(shared.clone()), tokio::io::sink());
@@ -265,17 +264,18 @@ async fn timeout_owns_the_cause_while_a_busy_sink_fails(#[case] cause: TerminalC
         64,
     )));
     let _busy = sink.lock().await;
+    let mut driver = SplitDriver::new(transport, shared.clone());
     assert!(
         timeout_close(
-            &transport,
+            &driver.transport,
             &sink,
             &Config::default(),
-            1001,
-            "timeout",
+            (1001, "timeout", cause),
             &shared,
-            cause
+            &mut driver.terminal.cause,
         )
         .await
     );
+    drop(driver);
     assert_eq!(shared.terminal_cause(), Some(cause));
 }
