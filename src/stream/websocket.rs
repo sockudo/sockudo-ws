@@ -1576,15 +1576,13 @@ impl SplitShared {
             .is_ok()
     }
 
-    fn accepts_control(&self) -> bool {
+    // Cancellation always publishes FINISHING or a terminal state first.
+    // write_split_bytes checks the token if encoding races a drop.
+    fn can_write(&self) -> bool {
         matches!(
             self.status.load(Ordering::Acquire),
             SPLIT_OPEN | SPLIT_LOCAL_CLOSING | SPLIT_PEER_CLOSING | SPLIT_READ_ERROR_PENDING
         )
-    }
-
-    fn can_write(&self) -> bool {
-        self.accepts_control() && !self.cancel.is_cancelled()
     }
 
     // A timeout may claim the connection while a frame is being decoded.
@@ -2040,7 +2038,7 @@ impl SplitReadState {
             Self::PeerClosed | Self::Reading => return self.finish(shared).await,
             Self::Pending(_) => {}
         }
-        let permit = if shared.accepts_control() {
+        let permit = if shared.can_write() {
             tx.reserve().await.ok()
         } else {
             None
@@ -4328,8 +4326,11 @@ mod tests {
         assert!(reader.next().await.is_none());
     }
 
+    #[rstest::rstest]
+    #[case::before_encoding(false)]
+    #[case::during_encoding(true)]
     #[tokio::test]
-    async fn cancelled_frame_write_stops_before_encoding_or_transport_io() {
+    async fn cancelled_frame_write_stops_before_transport_io(#[case] during_encoding: bool) {
         let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let mut sink = SplitSink::new(
             FailingWriter {
@@ -4339,18 +4340,21 @@ mod tests {
             64,
         );
         let shared = SplitShared::new(false, true, 1);
-        shared.cancel.cancel();
+        if !during_encoding {
+            shared.cancel_connection();
+        }
         let mut encoded = false;
 
         let result = sink
             .write_frame(&shared, |encoder, buf| {
                 encoded = true;
+                shared.cancel_connection();
                 encoder.encode_message(&Message::text("cancelled"), buf)
             })
             .await;
 
         assert!(matches!(result, Err(Error::ConnectionClosed)));
-        assert!(!encoded);
+        assert_eq!(encoded, during_encoding);
         assert_eq!(polls.load(Ordering::Relaxed), 0);
     }
 
