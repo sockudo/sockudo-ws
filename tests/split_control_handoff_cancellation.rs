@@ -135,6 +135,21 @@ macro_rules! handoff_cases {
                 assert!(cancelled_any, "the fixture must cancel a waiting hand-off");
             }
 
+            #[rstest::rstest]
+            #[case::binary([0x82, 0])]
+            #[case::ping(PING)]
+            #[tokio::test]
+            async fn dropping_writer_stops_buffered_delivery_before_driver_runs(
+                #[case] tail: [u8; 2],
+            ) {
+                let (io, mut peer) = tokio::io::duplex(64);
+                let (mut reader, writer) = ($split)(io);
+                peer.write_all(&burst(PONG, 1, &tail)).await.unwrap();
+                assert!(reader.next().await.unwrap().unwrap().is_pong());
+                drop(writer);
+                assert!(reader.next().await.is_none());
+            }
+
             #[tokio::test]
             async fn waiting_handoff_ends_when_the_driver_stops() {
                 let (io, mut peer) = tokio::io::duplex(64 * 1024);

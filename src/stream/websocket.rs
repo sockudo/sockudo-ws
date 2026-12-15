@@ -1576,11 +1576,15 @@ impl SplitShared {
             .is_ok()
     }
 
-    fn can_write(&self) -> bool {
+    fn accepts_control(&self) -> bool {
         matches!(
             self.status.load(Ordering::Acquire),
             SPLIT_OPEN | SPLIT_LOCAL_CLOSING | SPLIT_PEER_CLOSING | SPLIT_READ_ERROR_PENDING
-        ) && !self.cancel.is_cancelled()
+        )
+    }
+
+    fn can_write(&self) -> bool {
+        self.accepts_control() && !self.cancel.is_cancelled()
     }
 
     // A timeout may claim the connection while a frame is being decoded.
@@ -1799,6 +1803,15 @@ struct SplitWriterCore<W, E> {
     shared: Arc<SplitShared>,
 }
 
+impl<W, E> Drop for SplitWriterCore<W, E> {
+    fn drop(&mut self) {
+        // Publish before cancellation so the reader can decide whether to
+        // hand off a control frame without locking the cancellation token.
+        self.shared.request_finish();
+        self.shared.cancel.cancel();
+    }
+}
+
 impl<W, E> SplitWriterCore<W, E>
 where
     W: AsyncWrite + Unpin,
@@ -2003,7 +2016,7 @@ impl SplitReadState {
             Self::PeerClosed | Self::Reading => return self.finish(shared).await,
             Self::Pending(_) => {}
         }
-        let permit = if shared.can_write() {
+        let permit = if shared.accepts_control() {
             tx.reserve().await.ok()
         } else {
             None
@@ -2374,12 +2387,6 @@ where
     /// draining, when the reader may still have messages to deliver.
     pub fn is_closed(&self) -> bool {
         self.core.is_closed()
-    }
-}
-
-impl<S> Drop for SplitWriter<S> {
-    fn drop(&mut self) {
-        self.core.shared.cancel.cancel();
     }
 }
 
@@ -3938,13 +3945,6 @@ where
     /// and allows the same bounded drain as [`Self::send`].
     pub async fn flush(&mut self) -> Result<()> {
         self.core.flush().await
-    }
-}
-
-#[cfg(feature = "permessage-deflate")]
-impl<S> Drop for CompressedSplitWriter<S> {
-    fn drop(&mut self) {
-        self.core.shared.cancel.cancel();
     }
 }
 
