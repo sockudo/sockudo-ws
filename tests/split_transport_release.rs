@@ -116,6 +116,18 @@ async fn dropping_the_reader_prevents_flush_before_the_driver_runs() {
     assert_eq!(gate.flush_polls.load(Ordering::Relaxed), 0);
 }
 
+#[tokio::test]
+async fn cancelling_a_pending_flush_prevents_a_second_transport_poll() {
+    let (mut io, _peer, gate) = connection(64);
+    io.fail_flush = true;
+    let (reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    let mut flush = std::pin::pin!(writer.flush());
+    assert!(futures_util::poll!(&mut flush).is_pending());
+    drop(reader);
+    assert!(matches!(flush.await, Err(Error::ConnectionClosed)));
+    assert_eq!(gate.flush_polls.load(Ordering::Relaxed), 1);
+}
+
 #[cfg(feature = "permessage-deflate")]
 #[rstest::rstest]
 #[case::peer_close(b"\x88\x00")]

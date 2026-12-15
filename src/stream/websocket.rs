@@ -1936,11 +1936,22 @@ where
             drop(sink);
             return Err(self.current_error().await);
         }
-        let result = tokio::select! {
-            biased;
-            () = self.shared.cancel.cancelled() => Err(Error::ConnectionClosed),
-            result = sink.writer.flush() => result.map_err(Into::into),
-        };
+        // Register a cancellation waker only if the transport would wait.
+        // Check cancellation before every poll, including after a wakeup.
+        let mut cancelled = std::pin::pin!(self.shared.cancel.cancelled());
+        let result = std::future::poll_fn(|cx| {
+            if self.shared.cancel.is_cancelled() {
+                return Poll::Ready(Err(Error::ConnectionClosed));
+            }
+            match Pin::new(&mut sink.writer).poll_flush(cx) {
+                Poll::Ready(result) => Poll::Ready(result.map_err(Into::into)),
+                Poll::Pending => cancelled
+                    .as_mut()
+                    .poll(cx)
+                    .map(|()| Err(Error::ConnectionClosed)),
+            }
+        })
+        .await;
         if result.is_err() && !self.shared.cancel.is_cancelled() {
             self.shared.write_failed();
         }
