@@ -13,6 +13,7 @@ use tokio::sync::Notify;
 
 struct WriteGate {
     remaining: AtomicUsize,
+    flush_polls: AtomicUsize,
     bytes: Mutex<Vec<u8>>,
     blocked: Notify,
     shutdown_started: Notify,
@@ -21,6 +22,8 @@ struct WriteGate {
 
 struct GatedIo {
     input: DuplexStream,
+    fail_flush: bool,
+    drop_gate: Option<(Arc<Notify>, std::sync::mpsc::Receiver<()>)>,
     gate: Arc<WriteGate>,
 }
 
@@ -54,8 +57,16 @@ impl AsyncWrite for GatedIo {
         Poll::Ready(Ok(count))
     }
 
-    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        Poll::Ready(Ok(()))
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let polls = self.gate.flush_polls.fetch_add(1, Ordering::Relaxed);
+        if !self.fail_flush {
+            return Poll::Ready(Ok(()));
+        }
+        if polls == 0 {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -66,6 +77,10 @@ impl AsyncWrite for GatedIo {
 
 impl Drop for GatedIo {
     fn drop(&mut self) {
+        if let Some((started, release)) = self.drop_gate.take() {
+            started.notify_one();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        }
         self.gate.dropped.store(true, Ordering::Relaxed);
     }
 }
@@ -74,6 +89,7 @@ fn connection(write_limit: usize) -> (GatedIo, DuplexStream, Arc<WriteGate>) {
     let (input, peer) = tokio::io::duplex(4096);
     let gate = Arc::new(WriteGate {
         remaining: AtomicUsize::new(write_limit),
+        flush_polls: AtomicUsize::new(0),
         bytes: Mutex::new(Vec::new()),
         blocked: Notify::new(),
         shutdown_started: Notify::new(),
@@ -82,11 +98,135 @@ fn connection(write_limit: usize) -> (GatedIo, DuplexStream, Arc<WriteGate>) {
     (
         GatedIo {
             input,
+            fail_flush: false,
+            drop_gate: None,
             gate: gate.clone(),
         },
         peer,
         gate,
     )
+}
+
+#[tokio::test]
+async fn dropping_the_reader_prevents_flush_before_the_driver_runs() {
+    let (io, _peer, gate) = connection(64);
+    let (reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    drop(reader);
+    assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+    assert_eq!(gate.flush_polls.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[rstest::rstest]
+#[case::peer_close(b"\x88\x00")]
+#[case::pending_parse_error(b"\x82\x01a\x83\x00")]
+#[tokio::test(start_paused = true)]
+async fn failed_flush_during_read_close_stops_output_and_releases_io(#[case] bytes: &[u8]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut io, mut peer, gate) = connection(64);
+    io.fail_flush = true;
+    let config = Config::builder().auto_ping(false).idle_timeout(0).build();
+    let (mut reader, mut writer) =
+        sockudo_ws::CompressedWebSocketStream::client(io, config, Default::default()).split();
+    let mut flush = std::pin::pin!(writer.flush());
+    assert!(futures_util::poll!(&mut flush).is_pending());
+    peer.write_all(bytes).await.unwrap();
+    let first = reader.next().await.unwrap().unwrap();
+    let failed = async {
+        assert!(matches!(flush.await, Err(Error::ConnectionClosed)));
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    };
+    tokio::time::timeout(Duration::from_secs(1), failed)
+        .await
+        .unwrap();
+    assert!(gate.dropped.load(Ordering::Relaxed));
+    assert_eq!(gate.flush_polls.load(Ordering::Relaxed), 2);
+    assert!(gate.bytes.lock().unwrap().is_empty());
+    if first.is_binary() {
+        assert!(matches!(
+            reader.next().await,
+            Some(Err(Error::InvalidFrame(_)))
+        ));
+    } else {
+        assert!(first.is_close());
+    }
+    assert!(reader.next().await.is_none());
+}
+
+#[rstest::rstest]
+#[case::idle(false)]
+#[case::drain(true)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn terminal_waiters_stay_pending_until_drop_completes(#[case] drain: bool) {
+    let (mut io, _peer, gate) = connection(64);
+    let started = Arc::new(Notify::new());
+    let (release, wait) = std::sync::mpsc::channel();
+    io.drop_gate = Some((started.clone(), wait));
+    io.fail_flush = drain;
+    let config = Config::builder()
+        .auto_ping(false)
+        .idle_timeout(if drain { 0 } else { 1 })
+        .close_timeout(if drain { 1 } else { 0 })
+        .build();
+    let (mut reader, mut writer) = WebSocketStream::client(io, config).split();
+    if drain {
+        assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+    }
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    let mut read = std::pin::pin!(reader.next());
+    let mut write = std::pin::pin!(writer.flush());
+    assert!(futures_util::poll!(&mut read).is_pending());
+    assert!(futures_util::poll!(&mut write).is_pending());
+    release.send(()).unwrap();
+    if drain {
+        assert!(read.await.is_none());
+        assert!(matches!(write.await, Err(Error::ConnectionClosed)));
+    } else {
+        assert!(matches!(read.await, Some(Err(Error::IdleTimeout))));
+        assert!(matches!(write.await, Err(Error::IdleTimeout)));
+    }
+    assert!(gate.dropped.load(Ordering::Relaxed));
+}
+
+struct FailedRead;
+
+impl AsyncRead for FailedRead {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Ready(Err(io::Error::other("read failed")))
+    }
+}
+
+#[rstest::rstest]
+#[case::before_split(true)]
+#[case::after_split(false)]
+#[tokio::test(start_paused = true)]
+async fn read_failure_releases_transport_with_live_handles(#[case] before_split: bool) {
+    use futures_util::StreamExt;
+    use tokio::io::AsyncReadExt;
+
+    let (output, mut peer) = tokio::io::duplex(64);
+    let config = Config::builder().auto_ping(false).idle_timeout(0).build();
+    let mut ws = WebSocketStream::client(tokio::io::join(FailedRead, output), config);
+    if before_split {
+        assert!(matches!(ws.next().await, Some(Err(Error::Io(_)))));
+    }
+    let (mut reader, _writer) = ws.split();
+    if !before_split {
+        assert!(matches!(reader.next().await, Some(Err(Error::Io(_)))));
+    }
+    let mut buf = [0];
+    let read = tokio::time::timeout(Duration::from_secs(1), peer.read(&mut buf))
+        .await
+        .unwrap();
+    assert_eq!(read.unwrap(), 0);
+    assert!(reader.next().await.is_none());
 }
 
 fn decode_client_frame(bytes: &[u8]) -> (u8, Vec<u8>) {
