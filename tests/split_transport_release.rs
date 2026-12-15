@@ -166,6 +166,31 @@ async fn panicking_flush_reports_io_error_to_the_other_task() {
     assert!(gate.dropped.load(Ordering::Relaxed));
 }
 
+#[tokio::test]
+async fn driver_exit_stops_new_io_before_transport_destruction() {
+    let (mut io, _peer, gate) = connection(64);
+    let started = Arc::new(Notify::new());
+    let (release, wait) = std::sync::mpsc::channel();
+    io.drop_gate = Some((started.clone(), wait));
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let (reader, mut writer) = {
+        let _entered = runtime.enter();
+        WebSocketStream::client(io, Config::default()).split()
+    };
+    let exit = tokio::task::spawn_blocking(move || drop(runtime));
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .unwrap();
+    assert!(reader.is_closed() && writer.is_closed());
+    assert!(!gate.dropped.load(Ordering::Relaxed));
+    assert!(writer.flush().now_or_never().is_none());
+    release.send(()).unwrap();
+    exit.await.unwrap();
+    assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+}
+
 #[cfg(panic = "unwind")]
 #[tokio::test(start_paused = true)]
 async fn panicking_pong_releases_the_poisoned_transport_and_wakes_the_reader() {
@@ -210,6 +235,19 @@ fn losing_the_driver_during_shutdown_preserves_the_timeout() {
 async fn dropping_the_reader_prevents_flush_before_the_driver_runs() {
     let (io, _peer, gate) = connection(64);
     let (reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    drop(reader);
+    assert!(writer.is_closed());
+    assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));
+    assert_eq!(gate.flush_polls.load(Ordering::Relaxed), 0);
+}
+
+#[cfg(feature = "permessage-deflate")]
+#[tokio::test]
+async fn dropping_compressed_reader_stops_writes_before_the_driver_runs() {
+    let (io, _peer, gate) = connection(64);
+    let (reader, mut writer) =
+        sockudo_ws::CompressedWebSocketStream::client(io, Config::default(), Default::default())
+            .split();
     drop(reader);
     assert!(writer.is_closed());
     assert!(matches!(writer.flush().await, Err(Error::ConnectionClosed)));

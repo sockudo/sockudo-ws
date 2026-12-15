@@ -2499,6 +2499,7 @@ impl<S> SplitDriver<S> {
 
 impl<S> Drop for SplitDriver<S> {
     fn drop(&mut self) {
+        // Stop admission before the stream's destructor can block or unwind.
         self.terminal.shared.request_finish();
         self.transport.release();
     }
