@@ -2216,6 +2216,10 @@ where
                     .process_next_with_activity(&mut self.read_buf, &mut accepted_fragment)
                 {
                     Ok(message) => {
+                        // A timeout can win while decoding a buffered frame.
+                        if self.shared.read_stopped() {
+                            continue;
+                        }
                         if accepted_fragment {
                             self.shared.note_inbound();
                         }
@@ -2227,16 +2231,13 @@ where
                         if self.shared.accept_read_end(SPLIT_READ_ERROR_PENDING) {
                             self.pending_parse_error = Some(error);
                         }
-                        None
+                        continue;
                     }
                 }
             } else {
                 None
             };
 
-            if self.pending_parse_error.is_none() && self.shared.read_stopped() {
-                continue;
-            }
             if let Some(msg) = message {
                 let request = match msg {
                     Message::Ping(data) => ControlRequest::Ping(data, super::clock::Instant::now()),
@@ -2276,12 +2277,7 @@ where
             tokio::select! {
                 biased;
                 result = self.reader.read_buf(&mut self.read_buf) => {
-                    // A terminal cause published while the read was pending wins
-                    // over new bytes or an I/O error. Immediately ready reads do
-                    // not need to register a terminal waiter.
-                    if self.shared.read_stopped() {
-                        continue;
-                    }
+                    // The loop rechecks terminal state before decoding new bytes.
                     match result {
                         Ok(0) => {
                             self.shared.request_finish();
@@ -2291,7 +2287,7 @@ where
                             self.has_unprocessed_read_data = true;
                         },
                         Err(error) => {
-                            if self.shared.request_finish() {
+                            if !self.shared.read_stopped() && self.shared.request_finish() {
                                 return Some(Err(error.into()));
                             }
                         }
