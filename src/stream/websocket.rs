@@ -2488,8 +2488,10 @@ impl<S> SplitDriver<S> {
         S: AsyncWrite + Unpin,
     {
         let shared = &self.terminal.shared;
-        if shared.can_write() && shared.request_finish() {
-            let mut stream = self.transport.take_for_shutdown();
+        if shared.can_write()
+            && shared.request_finish()
+            && let Some(mut stream) = self.transport.take_for_shutdown()
+        {
             bounded_shutdown_until(&mut stream, deadline, shared).await;
         }
     }
@@ -2826,15 +2828,15 @@ where
     // hide a concurrent write failure behind FINISHING, then acquire the
     // released sink and append a Close to a partial frame.
     let guard = sink.try_lock();
+    // Stop reads before shutdown so EOF cannot replace the timeout.
     if !shared.transition_from_open(SPLIT_FINISHING) {
         return false;
     }
     *terminal = cause;
     // A held sink may contain a partial frame. Do not append Close to it.
-    if let Ok(mut guard) = guard {
-        // Stop reads before the Close write and shutdown. Otherwise a concurrent
-        // EOF could replace the already-expired timeout with ConnectionClosed.
-        let mut stream = transport.take_for_shutdown();
+    if let Ok(mut guard) = guard
+        && let Some(mut stream) = transport.take_for_shutdown()
+    {
         let close = Message::Close(Some(CloseReason::new(code, bounded_close_reason(reason))));
         if guard
             .encode_frame(|encoder, buf| encoder.encode_message(&close, buf))

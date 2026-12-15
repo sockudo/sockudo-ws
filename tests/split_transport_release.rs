@@ -61,6 +61,7 @@ impl AsyncWrite for GatedIo {
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        assert!(!self.panic_on_write, "injected flush panic");
         let polls = self.gate.flush_polls.fetch_add(1, Ordering::Relaxed);
         if !self.fail_flush {
             return Poll::Ready(Ok(()));
@@ -139,6 +140,30 @@ fn losing_the_driver_releases_io_and_stops_both_halves(#[case] started: bool) {
         writer.send_text("late").now_or_never(),
         Some(Err(Error::ConnectionClosed))
     ));
+}
+
+#[cfg(panic = "unwind")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn panicking_flush_reports_io_error_to_the_other_task() {
+    let (mut io, _peer, gate) = connection(64);
+    io.panic_on_write = true;
+    let (mut reader, mut writer) = WebSocketStream::client(io, Config::default()).split();
+    // Keep the writer alive so its destructor cannot close the connection
+    // between poisoning the transport and polling the reader.
+    let writer = tokio::spawn(async move {
+        let flush = std::panic::AssertUnwindSafe(writer.flush());
+        assert!(flush.catch_unwind().await.is_err());
+        writer
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        reader.next().now_or_never(),
+        Some(Some(Err(Error::Io(_))))
+    ));
+    assert!(reader.next().await.is_none());
+    assert!(writer.is_closed());
+    assert!(gate.dropped.load(Ordering::Relaxed));
 }
 
 #[cfg(panic = "unwind")]

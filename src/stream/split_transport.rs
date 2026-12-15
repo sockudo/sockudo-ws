@@ -35,17 +35,34 @@ impl<S> SplitTransport<S> {
         (reader, writer)
     }
 
-    pub(super) fn take_for_shutdown(&self) -> S {
-        self.shared
+    fn poll_io<T>(
+        &self,
+        poll: impl FnOnce(Pin<&mut S>) -> Poll<io::Result<T>>,
+    ) -> Poll<io::Result<T>>
+    where
+        S: Unpin,
+    {
+        // A panic can leave both handles alive. Unlike driver shutdown,
+        // poisoning alone does not guarantee a later wakeup.
+        let mut slot = self
+            .shared
             .stream
             .lock()
-            .unwrap()
-            .take()
-            .expect("only the driver takes the stream for shutdown")
+            .map_err(|_| io::Error::other("split transport panicked during I/O"))?;
+        match slot.as_mut() {
+            Some(stream) => poll(Pin::new(stream)),
+            None => Poll::Pending,
+        }
+    }
+
+    pub(super) fn take_for_shutdown(&self) -> Option<S> {
+        // Leave a poisoned stream for release without polling it again.
+        let mut slot = self.shared.stream.lock().ok()?;
+        Some(slot.take().expect("the driver takes the stream once"))
     }
 
     pub(super) fn release(&self) {
-        // A panicking control write may have poisoned the mutex. Only take
+        // A panicking I/O operation may have poisoned the mutex. Only take
         // the stream for disposal in that case, never resume public I/O.
         let stream = {
             let mut slot = self.shared.stream.lock().unwrap_or_else(|error| {
@@ -72,10 +89,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for SplitTransport<S> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        match &mut *self.shared.stream.lock().unwrap() {
-            Some(stream) => Pin::new(stream).poll_read(cx, buf),
-            None => Poll::Pending,
-        }
+        self.poll_io(|stream| stream.poll_read(cx, buf))
     }
 }
 
@@ -85,24 +99,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplitTransport<S> {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
-        match &mut *self.shared.stream.lock().unwrap() {
-            Some(stream) => Pin::new(stream).poll_write(cx, buf),
-            None => Poll::Pending,
-        }
+        self.poll_io(|stream| stream.poll_write(cx, buf))
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self.shared.stream.lock().unwrap() {
-            Some(stream) => Pin::new(stream).poll_flush(cx),
-            None => Poll::Pending,
-        }
+        self.poll_io(|stream| stream.poll_flush(cx))
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        match &mut *self.shared.stream.lock().unwrap() {
-            Some(stream) => Pin::new(stream).poll_shutdown(cx),
-            None => Poll::Pending,
-        }
+        self.poll_io(|stream| stream.poll_shutdown(cx))
     }
 
     fn poll_write_vectored(
@@ -110,10 +115,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for SplitTransport<S> {
         cx: &mut Context<'_>,
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
-        match &mut *self.shared.stream.lock().unwrap() {
-            Some(stream) => Pin::new(stream).poll_write_vectored(cx, bufs),
-            None => Poll::Pending,
-        }
+        self.poll_io(|stream| stream.poll_write_vectored(cx, bufs))
     }
 
     fn is_write_vectored(&self) -> bool {

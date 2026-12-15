@@ -168,6 +168,34 @@ impl AsyncWrite for PartialWrite {
     }
 }
 
+#[cfg(panic = "unwind")]
+#[tokio::test]
+async fn poisoned_reader_prevents_flush_and_orderly_shutdown() {
+    use futures_util::FutureExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    struct PanickingRead;
+
+    impl tokio::io::AsyncRead for PanickingRead {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            panic!("injected read panic")
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let io = tokio::io::join(PanickingRead, PartialWrite(calls.clone()));
+    let (mut reader, mut writer) = super::SplitTransport::pair(io);
+    let read = std::panic::AssertUnwindSafe(reader.read_u8());
+    assert!(read.catch_unwind().await.is_err());
+    assert!(matches!(writer.flush().now_or_never(), Some(Err(_))));
+    assert!(writer.take_for_shutdown().is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
 #[tokio::test]
 async fn queued_flush_skips_the_transport_after_a_partial_write_fails() {
     let calls = Arc::new(AtomicUsize::new(0));
