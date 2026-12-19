@@ -623,8 +623,31 @@ pub async fn client_handshake_with_headers<S>(
 where
     S: AsyncRead + AsyncWrite + ?Sized,
 {
+    client_handshake_with_extensions_and_headers(stream, host, path, protocol, None, extra_headers).await
+}
+
+/// Perform a client-side handshake with additional WebSocket extensions and
+/// HTTP headers.
+///
+/// Header names and values are validated before any bytes are written. Headers
+/// managed by the WebSocket handshake cannot be supplied through
+/// `extra_headers`.
+///
+/// Once writing begins, cancelling this future leaves the stream in an
+/// indeterminate handshake state and the stream should not be reused.
+pub async fn client_handshake_with_extensions_and_headers<S>(
+    stream: &mut S,
+    host: &str,
+    path: &str,
+    protocol: Option<&str>,
+    extensions: Option<&str>,
+    extra_headers: Option<&[(String, String)]>,
+) -> Result<HandshakeResult>
+where
+    S: AsyncRead + AsyncWrite + ?Sized,
+{
     let key = generate_key();
-    let request = build_request_with_headers(host, path, &key, protocol, None, extra_headers)?;
+    let request = build_request_with_headers(host, path, &key, protocol, extensions, extra_headers)?;
 
     write_all_owned(stream, request).await?;
     stream.flush().await?;
@@ -717,6 +740,62 @@ where
         client_handshake_with_headers(&mut stream, host, path, protocol, extra_headers).await?;
     let ws =
         CompioWebSocketStream::client_with_leftover(stream, config, handshake.leftover.clone());
+    Ok((ws, handshake))
+}
+
+/// Connect an already-connected Compio transport as a client WebSocket with
+/// compression.
+#[cfg(feature = "permessage-deflate")]
+pub async fn connect_async_with_compression<S>(
+    stream: S,
+    host: &str,
+    path: &str,
+    protocol: Option<&str>,
+    config: Config,
+) -> Result<(CompioCompressedWebSocketStream<S>, HandshakeResult)>
+where
+    S: AsyncRead + AsyncWrite,
+{
+    connect_async_with_compression_and_headers(stream, host, path, protocol, None, config).await
+}
+
+/// Connect an already-connected Compio transport as a client WebSocket with
+/// compression and additional HTTP headers.
+///
+/// Headers managed by the HTTP upgrade handshake cannot be overridden.
+/// Once writing begins, cancelling this future leaves the stream in an
+/// indeterminate handshake state and the stream should not be reused.
+#[cfg(feature = "permessage-deflate")]
+pub async fn connect_async_with_compression_and_headers<S>(
+    mut stream: S,
+    host: &str,
+    path: &str,
+    protocol: Option<&str>,
+    extra_headers: Option<&[(String, String)]>,
+    config: Config,
+) -> Result<(CompioCompressedWebSocketStream<S>, HandshakeResult)>
+where
+    S: AsyncRead + AsyncWrite,
+{
+    use crate::DeflateWindowBits;
+
+    // Choose the WebSocket extension to negotiate based on the requested configuration.
+    let extension = match config.deflate.as_ref().map(|deflate| deflate.client_max_window_bits) {
+        Some(DeflateWindowBits::Bits9) => "permessage-deflate; max_client_window_bits=9",
+        Some(DeflateWindowBits::Bits10) => "permessage-deflate; max_client_window_bits=10",
+        Some(DeflateWindowBits::Bits11) => "permessage-deflate; max_client_window_bits=11",
+        Some(DeflateWindowBits::Bits12) => "permessage-deflate; max_client_window_bits=12",
+        Some(DeflateWindowBits::Bits13) => "permessage-deflate; max_client_window_bits=13",
+        Some(DeflateWindowBits::Bits14) => "permessage-deflate; max_client_window_bits=14",
+        Some(DeflateWindowBits::Bits15) => "permessage-deflate; max_client_window_bits",
+        None => "",
+    };
+
+    let handshake =
+        client_handshake_with_extensions_and_headers(&mut stream, host, path, protocol, Some(extension), extra_headers).await?;
+    let ws =
+        CompioCompressedWebSocketStream::client_with_leftover(stream, config.clone(), config.deflate.clone().unwrap_or_default(), handshake.leftover.clone());
+
     Ok((ws, handshake))
 }
 
