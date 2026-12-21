@@ -296,6 +296,8 @@ enum DeadlineReadOutcome {
     /// `next_or`'s other future completed; any bytes the cancelled read had
     /// already received are in the buffer, and its EOF/error result is kept.
     Interrupted(Option<io::Result<usize>>),
+    /// The other future won but the transport never returned the buffer.
+    InterruptedTimeout(Deadline),
 }
 
 async fn read_more_until<R>(
@@ -325,7 +327,17 @@ where
         result = read => DeadlineReadOutcome::Read(result),
         () = interrupted => {
             cancel.cancel();
-            let result = read.await;
+            // The interrupt consumed its output. Preserve it even if the
+            // transport fails to release the read before the hard deadline.
+            let result = if let Some(at) = hard_timeout {
+                let bound = epoch + Duration::from_millis(at.at());
+                let Some(result) = compio_until(bound, read).await else {
+                    return DeadlineReadOutcome::InterruptedTimeout(at);
+                };
+                result
+            } else {
+                read.await
+            };
             DeadlineReadOutcome::Interrupted((!read_was_cancelled(&result)).then_some(result))
         }
         () = timer => {
@@ -1962,7 +1974,8 @@ where
                         }
                         read_result
                     }
-                    DeadlineReadOutcome::Interrupted(_) => {
+                    DeadlineReadOutcome::Interrupted(_)
+                    | DeadlineReadOutcome::InterruptedTimeout(_) => {
                         unreachable!("plain receive does not race")
                     }
                 }
@@ -2014,7 +2027,9 @@ where
     /// Only the wait for transport input is raced: queued output, automatic
     /// control responses and an in-progress Close handshake complete first.
     /// Custom `AsyncRead` implementations must cooperate with Compio's
-    /// `CancelToken`, as for automatic Ping. If `next_or` itself is dropped, it
+    /// `CancelToken`, as for automatic Ping. If a hard deadline expires while
+    /// recovering the read, the connection closes and the completed `other`
+    /// output is still returned. If `next_or` itself is dropped, it
     /// is no more cancellation-safe than `next`.
     pub async fn next_or<F: Future>(&mut self, other: F) -> NextOr<F::Output> {
         let other = std::pin::pin!(other);
@@ -2276,6 +2291,12 @@ where
                             return Some(Err(error));
                         }
                         read_result
+                    }
+                    DeadlineReadOutcome::InterruptedTimeout(at) => {
+                        // Only Idle or Pong can be a hard deadline. Terminate
+                        // before exposing a stream whose buffer was consumed.
+                        self.handle_deadline(at, at.at()).await;
+                        return Some(Ok(NextStep::Interrupted));
                     }
                     DeadlineReadOutcome::Interrupted(read_result) => {
                         self.stash_interrupted_read(read_result);
@@ -3106,7 +3127,15 @@ where
                         cancel.cancel();
                         // Await the cancelled read: Compio returns the owned
                         // buffer with any bytes that had already arrived.
-                        let result = read.await;
+                        // The driver can still end the connection while
+                        // a non-cooperative transport holds the buffer.
+                        let result = futures_util::select_biased! {
+                            cause = terminal => {
+                                self.shared.terminate(cause.unwrap_or(CompioTerminalCause::ConnectionClosed));
+                                return Some(Ok(NextStep::Interrupted));
+                            }
+                            result = read => result,
+                        };
                         match result {
                             Ok(n) if n > 0 => {}
                             result if read_was_cancelled(&result) => {}
@@ -4056,7 +4085,8 @@ where
                         }
                         read_result
                     }
-                    DeadlineReadOutcome::Interrupted(_) => {
+                    DeadlineReadOutcome::Interrupted(_)
+                    | DeadlineReadOutcome::InterruptedTimeout(_) => {
                         unreachable!("compressed receive does not race")
                     }
                 }
