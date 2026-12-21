@@ -182,3 +182,21 @@ async fn peer_eof_ends_the_stream() {
         assert!(matches!(received, NextOr::Next(None)), "{received:?}");
     }
 }
+
+#[compio::test]
+async fn partial_frame_does_not_hold_a_reply() {
+    for cfg in [quiet(), heartbeat()] {
+        let (mut peer, socket) = tcp_pair().await;
+        let mut ws = CompioWebSocketStream::server(socket, cfg);
+        peer.write_all(vec![0x82, 0x81, 1]).await.0.unwrap();
+        let wake = compio::time::sleep(Duration::from_millis(20));
+        let result = compio::time::timeout(Duration::from_secs(2), ws.next_or(wake))
+            .await
+            .expect("a reply must not wait for more peer bytes");
+        assert!(matches!(result, NextOr::Other(())));
+        peer.write_all(vec![2, 3, 4, 43]).await.0.unwrap();
+        assert!(
+            matches!(ws.next().await, Some(Ok(Message::Binary(data))) if data.as_ref() == [42])
+        );
+    }
+}

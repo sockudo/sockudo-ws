@@ -191,3 +191,45 @@ async fn disabled_pong_and_idle_timeouts_leave_recovery_unbounded() {
             .is_err()
     );
 }
+
+impl compio::io::util::Splittable for NonCooperativeRead {
+    type ReadHalf = Self;
+    type WriteHalf = Self;
+
+    fn split(self) -> (Self, Self) {
+        (self, Self)
+    }
+}
+
+fn idle_connection() -> CompioWebSocketStream<NonCooperativeRead> {
+    let config = Config::builder()
+        .auto_ping(false)
+        .idle_timeout(1)
+        .close_timeout(0)
+        .build();
+    CompioWebSocketStream::client(NonCooperativeRead, config)
+}
+
+async fn outbound() -> u32 {
+    compio::time::sleep(Duration::from_millis(20)).await;
+    42
+}
+
+#[compio::test]
+async fn next_or_preserves_the_winner_but_obeys_idle_timeout() {
+    let mut ws = idle_connection();
+    let result = compio::time::timeout(Duration::from_secs(2), ws.next_or(outbound())).await;
+    assert!(matches!(result, Ok(sockudo_ws::compio::NextOr::Other(42))));
+    assert!(ws.is_closed());
+    assert!(ws.next().await.is_none());
+}
+
+#[compio::test]
+async fn next_or_observes_split_termination_during_read_recovery() {
+    let (mut reader, writer) = idle_connection().split();
+    let result = compio::time::timeout(Duration::from_secs(2), reader.next_or(outbound())).await;
+    assert!(matches!(result, Ok(sockudo_ws::compio::NextOr::Other(42))));
+    assert!(reader.is_closed());
+    assert!(writer.is_closed());
+    assert!(matches!(reader.next().await, Some(Err(Error::IdleTimeout))));
+}
